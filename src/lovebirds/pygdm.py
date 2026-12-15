@@ -27,6 +27,7 @@ import pandas as pd
 import xarray as xr
 from scipy.interpolate import BSpline
 from scipy.optimize import nnls
+from scipy.spatial.distance import pdist
 from sklearn.decomposition import PCA
 
 
@@ -253,7 +254,12 @@ def run_GDM(site_table, env_raster, abund=True, geo=False, n_splines=3,
 
     # --- build pairwise design matrix and response ---
     pairs = list(combinations(range(n_sites), 2))
-    y = np.array([_bray_curtis(bio[a], bio[b]) for a, b in pairs])
+    # NOTE: pdist returns pairs in the same order as combinations(range(n), 2)
+    y = pdist(bio, metric='braycurtis')
+    # NOTE: two empty sites give 0/0 = NaN in scipy; keep this port's original
+    #       convention of dissimilarity 0 for such pairs (see _bray_curtis)
+    y = np.where(np.isnan(y), 0.0, y)
+    assert len(y) == len(pairs)
 
     X_blocks = []
     for j in range(n_bands):

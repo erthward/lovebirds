@@ -6,7 +6,7 @@ from nlmpy import nlmpy
 from sklearn.neighbors import KernelDensity
 from dms_variants.ispline import Isplines
 import dms_variants
-from scipy.stats import norm, multivariate_normal
+from scipy.stats import norm, chi2
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
@@ -120,6 +120,72 @@ def _standardize_arr(arr: Union[vectorlike, rasterlike],
     else:
         out = (out - np.nanmean(out))/np.nanstd(out)
     return out
+
+
+def _pres_prob_matrix(env_vals: np.ndarray,
+                      mus: np.ndarray,
+                      sigmas: np.ndarray,
+                      use_multivar_normal: bool = False,
+                      prob_pres_thresh_round_to_1: Optional[float] = None,
+                     ) -> np.ndarray:
+    '''
+    Probability of presence of every species at every site, in one vectorized step.
+
+    Each species' niche is a Gaussian 'hill' in K-dimensional
+    environmental space, centred on mu_s with widths sigma_s (one per axis).
+    A site is a point in that space. Its probability of presence is the
+    probability that a random draw from the species' niche lands *at least as far*
+    from the niche centre as the site does (a two-tailed tail probability). It is
+    1 at the niche centre and falls towards 0 as the site moves out into the tails.
+
+    Parameters
+    ----------
+    env_vals : np.ndarray, shape (n_sites, K)
+        Environmental values at each site.
+    mus, sigmas : np.ndarray, shape (n_spp, K)
+        Species' niche centres and widths (native units of each layer).
+    use_multivar_normal : bool, default False
+        How the K axes are combined (see STEP 3 below).
+    prob_pres_thresh_round_to_1 : float or None, default None
+        If given, probabilities at or above this value are set to 1.
+
+    Returns
+    -------
+    np.ndarray, shape (n_sites, n_spp)
+    '''
+    env_vals = np.atleast_2d(env_vals)
+    K = env_vals.shape[1]
+    assert mus.shape == sigmas.shape and mus.shape[1] == K, (
+        f"shape mismatch: env {env_vals.shape}, mus {mus.shape}, sigmas {sigmas.shape}")
+    assert np.all(sigmas > 0), f"niche widths must be positive; min = {np.min(sigmas)}"
+    # STEP 1: distance of every site from every species' niche centre on each axis,
+    #         in units of that species' niche width (an (n_sites, n_spp, K) block of
+    #         'how many niche-SDs away' values; 0 = exactly at the niche centre)
+    z = np.abs(env_vals[:, None, :] - mus[None, :, :]) / sigmas[None, :, :]
+    if not use_multivar_normal:
+        # STEP 2: per-axis two-tailed tail probability, P(|Z| >= z) = 2*Phi(-z)
+        #         (e.g., z = 0 -> 1.0; z = 1.96 -> 0.05)
+        p_axes = 2 * norm.cdf(-z)
+        # STEP 3: combine axes by their geometric mean (K-th root of the product),
+        #         which keeps the result on the same scale as a single axis,
+        #         whatever the number of layers (e.g., p = 0.5 on all 3 axes -> 0.5)
+        # NOTE: the geometric mean is a deliberate choice; the plain product (the
+        #       joint probability of independent axes) would shrink presence
+        #       probabilities multiplicatively as layers are added
+        prob = np.prod(p_axes, axis=2) ** (1 / K)
+    else:
+        # STEP 2-3 (multivariate version): treat the niche as one K-dimensional
+        #         Gaussian (axes independent, i.e. diagonal covariance). The squared
+        #         standardized distance D^2 = sum_k z_k^2 then follows a chi-squared
+        #         distribution with K degrees of freedom, so the probability of a draw
+        #         at least as far out as the site is P(chi2_K >= D^2). For K = 1 this
+        #         is exactly the univariate 2*Phi(-z) above.
+        prob = chi2.sf(np.sum(z ** 2, axis=2), df=K)
+    # round values to 1 above a certain value, if required
+    if prob_pres_thresh_round_to_1 is not None:
+        prob = np.where(prob >= prob_pres_thresh_round_to_1, 1.0, prob)
+    assert np.all((prob >= 0) & (prob <= 1))
+    return prob
 
 
 
@@ -440,9 +506,17 @@ class Sim:
         for each species.
     max_poisson_lambda_across_spp : int, default 1000
         Upper bound used when randomly drawing `max_poisson_lambdas`.
-    detect_probs : vectorlike or None, default None
-        Per-species detection probabilities. If None, drawn randomly
-        (uniform on [0, 1]) for each species.
+    detect_probs : vectorlike, True, or None, default None
+        Per-species detection probabilities (only used when sampling with
+        `by_detect_prob=True`). If None, all species share a detection
+        probability of 1.0 (i.e., observation probability is set by effort
+        alone). If True, drawn randomly (uniform on [0, 1]) for each species.
+        If vectorlike, one probability per species, used as given.
+    seed : int or None, default None
+        Seed for this Sim's own random-number generator (used for all of its
+        random draws: species, communities, observations, survey sites).
+        If None, a seed is drawn at random; either way, the seed used is
+        printed and stored as `Sim.seed`, so any run can be reproduced.
     verbose : bool, default False
         If True, print progress information during simulation setup.
     debug : bool, default False
@@ -459,7 +533,14 @@ class Sim:
     fenvs : list of `fEnv` objects
     gamma : int
     sites : list of 2-tuples of floats
-        The (x, y) coordinates (cell centers) of every raster cell's simulated community.
+        The (x, y) coordinates (cell centers) of every raster cell's simulated
+        community, in row-major order (top row first, left to right).
+        Coordinate convention (shared by survey sites, output tables, and the
+        GeoTIFF written for GDM): x runs left to right over [0, ncol) and y
+        runs bottom to top over [0, nrow) (i.e., north up), so the cell in
+        row r and column c has its centre at (c + 0.5, nrow - r - 0.5).
+    seed : int
+        The seed used for this Sim's random-number generator.
     spp : dict
         Mapping of species IDs (ints) to `Species` objects.
     comms : list of dict
@@ -481,12 +562,20 @@ class Sim:
                  prob_pres_thresh_round_to_1: Optional[float] = None,
                  max_poisson_lambdas: Optional[vectorlike] = None,
                  max_poisson_lambda_across_spp: int = 1000,
-                 detect_probs: Optional[vectorlike] = None,
+                 detect_probs: Optional[Union[bool, vectorlike]] = None,
+                 seed: Optional[int] = None,
                  verbose: bool = False,
                  debug: bool = False,
                  timeit: bool = True,
                 ) -> None:
-        # validate args
+        # set up this Sim's own random-number generator, so that results are
+        # reproducible from the seed alone (independent of numpy's global state)
+        # NOTE: if no seed is given, draw one, so that it can still be reported
+        if seed is None:
+            seed = int(np.random.SeedSequence().generate_state(1)[0])
+        self.seed = int(seed)
+        self._rng = np.random.default_rng(self.seed)
+        print(f"lovebirds Sim seed: {self.seed}")
         # store behavioral params
         self._verbose = verbose
         self._debug = debug
@@ -513,10 +602,8 @@ class Sim:
                        )
         # make niche KDE
         self._make_niche_kde()
-        # create community sites
-        n_comms = np.prod(self._dims)
-        sites = self._get_community_sites(n_comms)
-        self.sites = sites
+        # create community sites (one per raster cell)
+        self.sites = self._get_community_sites()
         self.n_sites = len(self.sites)
         # create all species
         self._make_all_species_runtime = None
@@ -597,14 +684,17 @@ class Sim:
         if debug is None:
             debug = self._debug
         assert len(env) == self._n_lyrs
-        assert np.all(env[0].shape == self._dims)
+        assert np.all([e.shape == self._dims for e in env]), (
+            f"all layers must have shape {self._dims}; got {[e.shape for e in env]}")
+        env_arr = np.array(env, dtype=float)
+        # NOTE: NaNs are not allowed anywhere in the landscape (every cell gets a community)
+        assert not np.any(np.isnan(env_arr)), (
+            f"environment contains {np.sum(np.isnan(env_arr))} NaN values; "
+            "fill or crop them before simulating")
         # check if the environment is different
-        env_changed = hasattr(self, 'env') and (not np.all(self.env == env))
-        # convert environment to np.ndarray and store it
-        self.env = np.array(env)
-        # add a depth-1 0th dimension, if env is just a single raster
-        if self._n_lyrs == 1:
-            self.env = self.env.reshape(-1, *self.env.shape)
+        env_changed = hasattr(self, 'env') and (not np.array_equal(self.env, env_arr))
+        # store the environment as an (n_layers, nrow, ncol) array
+        self.env = env_arr.reshape(self._n_lyrs, *self._dims)
         self._env_min_vals = [np.min(e) for e in self.env]
         self._env_max_vals = [np.max(e) for e in self.env]
         # set the environmetn's standard deviation, if doesn't yet exist and/or
@@ -613,48 +703,78 @@ class Sim:
             self._env_stds = [np.std(e) for e in self.env]
         # redraw communities, if the environment has changed
         if env_changed:
-            del self.comms
             self._sim_comms(verbose=verbose, timeit=timeit, debug=debug)
 
 
-    def _get_community_sites(self, n: int) -> List[Tuple[float]]:
+    def _get_community_sites(self) -> List[Tuple[float]]:
         '''
-        get the set of survey site points within a raster whose coordinates
-        range from 0 to dim-1 in both axes in dims; each point will be in a
-        separate raster cell, so n must not exceed the number of pixels
+        get the (x, y) coordinates of every raster cell's centre, in row-major
+        order (top row first, left to right), which is the order shared by
+        `self.sites`, `self.comms`, and `e.ravel()` for every layer `e`
+
+        Coordinate convention (north up; matches the GeoTIFF written for GDM):
+        x runs left to right over [0, ncol), y runs bottom to top over
+        [0, nrow), so cell (row r, col c) has centre (c + 0.5, nrow - r - 0.5).
+        (e.g., on a 7-row landscape, the top-left cell's centre is (0.5, 6.5)
+        and the bottom-left cell's is (0.5, 0.5))
         '''
-        dims = self._dims
-        assert n > 0 and n <= np.prod(dims)
-        X, Y = np.meshgrid(range(dims[0]), range(dims[1]))
-        xs = X.ravel()
-        ys = Y.ravel()
-        pts = [*zip(xs, ys)]
-        if n < np.prod(dims):
-            np.random.shuffle(pts)
-            idxs = np.random.choice(range(len(pts)), replace=False, size=n)
-        else:
-            idxs = np.array([*range(len(pts))])
-        # NOTE: add 0.5 to all site points, to place them in cell centers
-        pts = [tuple(np.array(pts[idx])+0.5) for idx in idxs]
-        return pts
+        nrow, ncol = self._dims
+        # row and column index of every cell, in row-major order
+        rr, cc = np.meshgrid(np.arange(nrow), np.arange(ncol), indexing='ij')
+        xs = cc.ravel() + 0.5
+        ys = (nrow - rr.ravel()) - 0.5
+        return [(float(x), float(y)) for x, y in zip(xs, ys)]
+
+
+    def _xy_to_rc(self,
+                  xy: Union[List[Tuple[float]], np.ndarray],
+                 ) -> Tuple[np.ndarray, np.ndarray]:
+        '''
+        convert continuous (x, y) landscape coordinates to integer (row, col)
+        raster indices (see `_get_community_sites` for the convention);
+        every point falls in exactly one cell (cells include their lower/left
+        edges and exclude their upper/right edges)
+        '''
+        xy = np.atleast_2d(np.asarray(xy, dtype=float))
+        assert xy.ndim == 2 and xy.shape[1] == 2, f"expected (x, y) pairs; got shape {xy.shape}"
+        nrow, ncol = self._dims
+        assert np.all((xy[:, 0] >= 0) & (xy[:, 0] < ncol)), (
+            f"x coordinates must lie in [0, {ncol}); got range "
+            f"{xy[:, 0].min()} to {xy[:, 0].max()}")
+        assert np.all((xy[:, 1] >= 0) & (xy[:, 1] < nrow)), (
+            f"y coordinates must lie in [0, {nrow}); got range "
+            f"{xy[:, 1].min()} to {xy[:, 1].max()}")
+        cols = np.floor(xy[:, 0]).astype(int)
+        # NOTE: y counts up from the bottom, but rows count down from the top
+        rows = nrow - 1 - np.floor(xy[:, 1]).astype(int)
+        return rows, cols
 
 
     def _make_niche_kde(self,
                         kernel='gaussian',
                         bandwidth='scott',
                        ):
-        # got rid of failed alpha idea; just sampling whole environment evenly
-        draw_cts = np.ones(self.env[0].shape)
-        assert np.all(draw_cts % 1 == 0)
-        draw_lists = []
-        for e in self.env:
-            draws = []
-            for i, ct in enumerate(draw_cts.ravel()):
-                for n in range(int(ct)):
-                    draws.append(e.ravel()[i])
-            draw_lists.append(draws)
+        '''
+        fit a kernel density estimate (KDE) to the cloud of points formed by
+        all cells' environmental values (one point per cell, in K-dimensional
+        environmental space), from which species' niche centres are later drawn
+        (so that niche centres are as common in any region of environmental
+        space as that environment is on the landscape)
+        '''
+        # stack the layers into an (n_cells, n_layers) cloud of points
+        X = np.stack([e.ravel() for e in self.env], axis=1)
+        # NOTE: standardize each layer (z-scores) before fitting, because
+        #       sklearn's KDE uses one scalar bandwidth for all axes, in the data's
+        #       units; without this, layers with narrow numerical ranges get
+        #       smoothed far more than layers with wide ones. Draws are
+        #       back-transformed to native units in `_make_all_species`.
+        self._kde_means = X.mean(axis=0)
+        self._kde_sds = X.std(axis=0)
+        assert np.all(self._kde_sds > 0), ("every environmental layer must vary "
+                                           f"across the landscape; SDs = {self._kde_sds}")
+        # NOTE: bandwidth 'scott' = n_cells^(-1/(K+4)), in SD units after standardizing
         kde = KernelDensity(kernel=kernel,
-                            bandwidth=bandwidth).fit(np.array(np.array(draw_lists).T))
+                            bandwidth=bandwidth).fit((X - self._kde_means) / self._kde_sds)
         self._niche_kde = kde
 
 
@@ -666,28 +786,48 @@ class Sim:
         create a dict of all species' ecological niches
         (i.e., μ and σ values for all environmental layers)
         '''
-        # draw species' niche centers from the niche KDE
-        spp_mus = self._niche_kde.sample(self.gamma)
+        # draw species' niche centers from the (standardized) niche KDE, then
+        # back-transform them to each layer's native units
+        spp_mus_std = self._niche_kde.sample(self.gamma,
+                            random_state=int(self._rng.integers(2**31 - 1)))
+        spp_mus = spp_mus_std * self._kde_sds + self._kde_means
 
         # draw species' lambdas for Poisson distributions determining survey
         # results (will be multiplied by probability of presence at a location, so
         # this is the maximum value that a Poisson draw will take in a location
         # where probability of presence goes to 1.0)
+        # NOTE: uniform on [1, max_poisson_lambda_across_spp] by default
         if max_poisson_lambdas is None:
-            max_poisson_lambdas = np.random.uniform(1,
+            max_poisson_lambdas = self._rng.uniform(1,
                                                     self.max_poisson_lambda_across_spp,
                                                     self.gamma,
                                                    )
         else:
+            max_poisson_lambdas = np.asarray(max_poisson_lambdas, dtype=float)
+            assert max_poisson_lambdas.shape == (self.gamma,)
             assert np.all(max_poisson_lambdas > 0)
-        # draw detection probabilities randomly, if not provided
+        # set species' detection probabilities
+        # NOTE: by default all species share d = 1.0, so that detection cannot
+        #       act as a hidden nuisance variable in analyses that don't study
+        #       it (and observation probability is then set by effort alone);
+        #       any shared value would leave opportunistic records unchanged
+        #       (species chosen in proportion to N * d) and merely rescale
+        #       effort in structured surveys
         if detect_probs is None:
-            detect_probs = np.random.uniform(low=0, high=1, size=self.gamma)
+            detect_probs = np.ones(self.gamma)
+        # NOTE: if True, drawn uniform on [0, 1], to make detection vary
+        #       among species
+        elif detect_probs is True:
+            detect_probs = self._rng.uniform(low=0, high=1, size=self.gamma)
         else:
-            assert type(detect_probs) in [list, tuple, np.ndarray]
-            assert len(detect_probs) == self.gamma
+            detect_probs = np.asarray(detect_probs, dtype=float)
+            assert detect_probs.shape == (self.gamma,)
             assert np.all(detect_probs >= 0)
             assert np.all(detect_probs <= 1)
+        # the slope-to-niche-width mapping below divides by this range
+        assert self._fenvs_slope_max > self._fenvs_slope_min, (
+            "all f(Env) functions have one identical constant slope, so niche "
+            "widths cannot be derived from turnover slopes")
         # use inverse of f(Env) slope at each μ to draw each σ
         # (following a rationale derived independently but that aligns with
         # Bush et al. 2019)
@@ -701,12 +841,14 @@ class Sim:
                 # user-specified max and min niche widths
                 slope_prop = ((slope - self._fenvs_slope_min)/
                               (self._fenvs_slope_max - self._fenvs_slope_min))
+                # NOTE: max niche width defaults to half the range of this
+                #       environmental layer if not user-specified (converted to
+                #       SD units, like min_niche_sigma and max_niche_sigma)
                 if self.max_niche_sigma is None:
-                    max_sigma_i = self.fenvs[i]._x_range/2
+                    max_sigma_i = ((self._env_max_vals[i] - self._env_min_vals[i])
+                                   / 2 / self._env_stds[i])
                 else:
                     max_sigma_i = self.max_niche_sigma
-                # NOTE: max niche width defaults to half the range of this
-                #       environmental variable if not user-specified
                 sigma = max_sigma_i - (
                         slope_prop*(max_sigma_i - self.min_niche_sigma))
                 sigma = np.clip(sigma,
@@ -738,117 +880,55 @@ class Sim:
         '''
         for a location described by the given environmental values,
         calculate the probability of presence of a species with the given niche
+        (single-site, single-species wrapper around `_pres_prob_matrix`)
         '''
-        if not use_multivar_normal:
-            # list of probability densities extracted from the normal distributions
-            # describing the species' niches on each environmental axis
-            probs = []
-            for n, e in enumerate(env_vals):
-                # get probability of presence for this axis by determining the
-                # probability of drawing, from the species' niche distribution
-                # on this environmental axis, a value equally or more extreme
-                # than the survey position's environmental value
-                # NOTE: calculating and then subtracting difference between survey
-                #       location's environmental value and niche center, then
-                #       subtracting that from the niche center in the CDF
-                #       calculation, thus getting the probability of a value being
-                #       that far below the niche center; then multiply by two to
-                #       get two-tailed probability of a value as extreme or more so
-                diff = np.abs(e-niche[n][0])
-                prob_n = 2 * (norm.cdf(x=niche[n][0]-diff,
-                                       loc=niche[n][0],
-                                       scale=niche[n][1],
-                                      ))
-                assert 0 <= prob_n <= 1
-                probs.append(prob_n)
-            # determine overall probability of presence as the product of all
-            # probabilities (i.e., the joint probability across all
-            # environmental axes, treating the axes as if they are independent...
-            # NOTE: ... even though in reality we could actually fold in cross-layer
-            #       correlation to account for chance non-independence between
-            #       environmental axes...)
-            # NOTE: ... we also ignore spatial autocorrelation of presence in real
-            #       species by ignoring any information about whether or not the
-            #       species has been determined present in proximal locations...
-            prob = np.prod(probs)**(1/3)
-        else:
-            # get arrays of niche centers and niche widths
-            mus = np.array([n[0] for n in niche])
-            sigmas = np.array([n[1] for n in niche])
-            # construct covariance matrix (NOTE: without covariance between layers!)
-            covar = np.zeros([len(mus)]*2)
-            covar[np.diag_indices_from(covar)] = sigmas
-            # get probability of presence using the cumulative distribution
-            # function of the multivariate normal described by the species' niche
-            # distributions on all axes (modeled as the probability of drawing
-            # from within the species' multivariate normal niche space
-            # a series of environmental values equally extreme as or more extreme
-            # than the environmental values observed as the survey position)
-            # NOTE: calculating and then subtracting difference between survey
-            #       location's environmental values and multivariate niche center,
-            #       then subtracting that from the niche center in the CDF
-            #       calculation, thus getting the probability of a value being
-            #       that far below the niche center; then multiplying by two to
-            #       get the two-tailed probability of a value as extreme or more so)
-            diffs = np.abs(env_vals-mus)
-            distr = multivariate_normal(mean=mus, cov=covar, allow_singular=False)
-            prob = 2 * distr.cdf(x=mus-diffs)
-            assert 0 <= prob <= 1
-        # round values to 1 above a certain value, if required
-        if (prob_pres_thresh_round_to_1 is not None and
-            prob >= prob_pres_thresh_round_to_1):
-            prob = 1
-        return prob
+        mus = np.array([[n[0] for n in niche]])
+        sigmas = np.array([[n[1] for n in niche]])
+        prob = _pres_prob_matrix(np.array([env_vals], dtype=float), mus, sigmas,
+                                 use_multivar_normal=use_multivar_normal,
+                                 prob_pres_thresh_round_to_1=prob_pres_thresh_round_to_1,
+                                )
+        return float(prob[0, 0])
 
 
-    def _sim_comm(self,
-                  i: float,
-                  j: float,
-                  max_prob_pres: float = 1.0,
-                  prob_pres_thresh_round_to_1: Optional[float] = None,
-                  use_multivar_normal: bool = False,
-                  debug: bool = False,
-                 ) -> Dict[int, int]:
+    def _niche_arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         '''
-        use the list of environmental layers provided and the dict of species
-        and their niches to simulate complete community composition at grid cell i,j
+        gather all species' niche centres, niche widths (each (n_spp, K)), and
+        max Poisson lambdas (n_spp,), in species-ID order (rebuilt from
+        `self.spp` each time, so edits to species propagate)
         '''
-        # list to store all species present
-        survey = {}
-        # get environmental values at point grid cell i,j
-        # NOTE: site points sit at cell centers, so int() converts to their cell indices
-        env_vals = [e[int(i), int(j)] for e in self.env]
-        for s, sp in self.spp.items():
-            # calculate presence probability
-            prob = self._calc_pres_prob(env_vals,
-                                   sp.niche,
-                                   use_multivar_normal=self._use_multivar_normal_niche,
-                                   prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
-                                 )
-            # determine presence as a Bernoulli draw on that probability
-            # NOTE: ... treating all layers as independent, even though
-            #       in reality we could actually fold in cross-layer
-            #       correlation to account for chance non-independence between
-            #       environmental axes...)
-            # NOTE: ... we also ignore spatial autocorrelation of presence in real
-            #       species by ignoring any information about whether or not the
-            #       species has been determined present in proximal locations...
-            if np.random.binomial(1, prob):
-                # if present, draw abundance from Poisson
-                # NOTE: altogether, this models survey results as an
-                # environmentally conditional zero-inflated Poisson
-                survey[s] = np.random.poisson(prob * sp.max_poisson_lambda)
-        return survey
+        ids = range(self.gamma)
+        mus = np.array([[n[0] for n in self.spp[s].niche] for s in ids], dtype=float)
+        sigmas = np.array([[n[1] for n in self.spp[s].niche] for s in ids], dtype=float)
+        lambdas = np.array([self.spp[s].max_poisson_lambda for s in ids], dtype=float)
+        return mus, sigmas, lambdas
 
 
     def _sim_comms(self,
                    verbose: Optional[bool] = None,
                    timeit: Optional[bool] = None,
                    debug: Optional[bool] = None,
+                   chunk_size: int = 5000,
                   ) -> None:
         '''
-        Produces a list of dicts, where each dict is the community (species id
-        keys and count values) at each site in self.sites.
+        Simulate the complete (true) community at every site in `self.sites`,
+        storing a list of {species ID: abundance} dicts as `self.comms`.
+
+        Model, for site i and species s:
+            P_si = probability of presence (see `_pres_prob_matrix`)
+            Z_si ~ Bernoulli(P_si)                         (is the species there?)
+            N_si = max(1, Poisson(P_si * lambda_s)), if Z_si = 1  (how many individuals?)
+
+        NOTE: abundances of present species are clipped to a minimum of 1, so
+              every Bernoulli presence is a real presence (probability of
+              presence is exactly P); where P * lambda is small (niche edges,
+              low-lambda species) this piles probability mass onto N = 1
+        NOTE: environmental axes are treated as independent, even though we
+              could fold in cross-layer correlation to account for chance
+              non-independence between environmental axes
+        NOTE: presence ignores spatial autocorrelation in real species
+              (no information on whether the species is present in neighbouring
+              cells is used); spatial structure arises only via the environment
         '''
         if verbose is None:
             verbose = self._verbose
@@ -859,30 +939,34 @@ class Sim:
         if timeit:
             start = time.time()
         if verbose:
-            print(f"\n\n\tSIMULATING COMMUNITIES AT SURVEY POINTS...\n\n")
-        # create the simulated communities at each point
-        if not hasattr(self, 'comms'):
-            comms = []
-            ct = 0
-            for i, j in self.sites:
-                if verbose:
-                    if ct%25 == 0:
-                        print(f"\n\t{np.round(100*(ct/len(self.sites)), 1)}% complete...\n")
-                survey = self._sim_comm(i,
-                                       j,
-                                       use_multivar_normal=self._use_multivar_normal_niche,
-                                       prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
-                                       debug=debug,
-                                      )
-                comms.append(survey)
-                ct+=1
-                # store the full communities
-                self.comms = comms
-                # NOTE: flip the _env_changed flag to False (it will stay
-                # that way unless and until the env is updated again)
-                self._env_changed = False
-        else:
-            pass
+            print(f"\n\n\tSIMULATING COMMUNITIES AT ALL {self.n_sites} CELLS...\n\n")
+        # (n_sites, K) table of environmental values, row-major like self.sites
+        site_env = np.stack([e.ravel() for e in self.env], axis=1)
+        mus, sigmas, lambdas = self._niche_arrays()
+        comms = []
+        # NOTE: process sites in chunks, to cap memory use at roughly
+        #       chunk_size x n_spp x K floats
+        for start_i in range(0, self.n_sites, chunk_size):
+            if verbose:
+                print(f"\t{np.round(100 * start_i / self.n_sites, 1)}% complete...")
+            # STEP 1: presence probabilities, (chunk, n_spp)
+            P = _pres_prob_matrix(site_env[start_i:start_i + chunk_size], mus, sigmas,
+                                  use_multivar_normal=self._use_multivar_normal_niche,
+                                  prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
+                                 )
+            # STEP 2: Bernoulli presences (uniform draw < P has probability P)
+            Z = self._rng.random(P.shape) < P
+            # STEP 3: Poisson abundances, clipped to >= 1, kept only where present
+            N = np.maximum(self._rng.poisson(P * lambdas[None, :]), 1) * Z
+            # STEP 4: store each site's community as {species ID: abundance >= 1}
+            for row in N:
+                present = np.nonzero(row)[0]
+                comms.append(dict(zip(present.tolist(), row[present].tolist())))
+            if debug:
+                print(f"\t\tmean P = {P.mean():.3f}; mean richness = {Z.sum(axis=1).mean():.1f}; "
+                      f"mean N per site = {N.sum(axis=1).mean():.1f}")
+        assert len(comms) == self.n_sites
+        self.comms = comms
         # store and report runtime, as needed
         if timeit:
             stop = time.time()
@@ -939,25 +1023,15 @@ class Sim:
         sites, which can be directly used to index self.sites or self.comms.
         '''
         if survey_sites is None:
-            list_inds = [*range(len(self.sites))]
+            list_inds = [*range(self.n_sites)]
         else:
-            # NOTE: 1 and 0 are reverse-ordered because x,y site expression from user
-            #       tranlsates to j,i indexing the way sites are identified in the model
-            for s in survey_sites:
-                assert 0<= s[1] <= self._dims[0]
-                assert 0<= s[0] <= self._dims[1]
-            # NOTE: each cell covers the span from its LL corner to just before its
-            #       UR corner, and Py zero-indexed, so this works out to any pair
-            #       of continuous coordinates being directly covertable to its cell
-            #       using simple int flooring
-            #       (e.g., (0.76, 2.3) falls within cell 2,0, which ranges from 0
-            #       to just less than 1 in the x dimension and 2 to just less than
-            #       3 in the y dimension)
-            # NOTE: sites are id'd by the coordinate pair of their centroids, so
-            #       add 0.5 to each
-            cell_inds = [(int(s[0])+0.5, int(s[1])+0.5) for s in survey_sites]
-            list_inds = [[i for i, s in enumerate(self.sites)
-                          if s==cell_ind][0] for cell_ind in cell_inds]
+            # NOTE: each survey point observes the community of the cell it falls
+            #       in (cells include their lower/left edges); because sites are
+            #       stored in row-major order, that cell's index is row*ncol + col
+            #       (e.g., on a 7-row x 5-col landscape, (x, y) = (0.76, 6.3) lies
+            #       in row 0, col 0 -> index 0; (4.2, 0.1) in row 6, col 4 -> 34)
+            rows, cols = self._xy_to_rc(survey_sites)
+            list_inds = (rows * self._dims[1] + cols).tolist()
         return list_inds
 
 
@@ -967,7 +1041,6 @@ class Sim:
                 absen: bool = True,
                 survey_sites: List[Tuple[float]] = None,
                 effort: Optional[Union[int, float, list, tuple, np.ndarray]] = None,
-                by_rel_abund: bool = True,
                 by_detect_prob: bool = False,
                 save: bool = False,
                 site_survey_filepath: str = None,
@@ -1006,25 +1079,24 @@ class Sim:
         absen : bool, default True
             If True, include species' absences (zero counts) in the output.
             Combines with `abund` to determine output data type (see Notes).
-        survey_sites : list of two-tuples of floats, or None, default None
-            A list of tuples of the x,y coordinates of all sites to be sampled.
-            If None, defaults to taking one sample at the center of every
-            raster cell on the landscape, where each simulated community is
-            located.
+        survey_sites : list of (x, y) tuples, (n, 2) array, or None, default None
+            Continuous (x, y) coordinates of all sites to be sampled (see the
+            `Sim` docstring for the coordinate convention; `draw_survey_sites`
+            generates these). Each survey observes the community of the cell it
+            falls in; several surveys may fall in the same cell. If None,
+            defaults to one survey at the centre of every raster cell.
         effort : float, or int, or vectorlike, or None, default None
-            Per-site sampling effort, expressed as a float (or int) on the [0, 1]
-            interval (where 1 = 100% effort = whole community observed).
-            Can be a float (same sampling effort at all `survey_sites`) or a vectorlike
-            (numpy.ndarray, list, or tuple of per-site sampling efforts).
-            Defaults to None, which just returns a single observation per site.
-        by_rel_abund : bool, default True
-            If True, draw species observations in proportion to their relative
-            abundances, such that rarer species are observed less often. Can
-            be combined with `by_detect_prob` (see Notes).
+            Per-site sampling effort on the [0, 1] interval, i.e. the fraction
+            of all individuals at the site that are observed (1 = whole
+            community observed, i.e. a census).
+            Can be a scalar (same effort at all survey sites) or a vectorlike
+            with one value per survey site (in the order of `survey_sites`, or of
+            `Sim.sites` if `survey_sites` is None).
+            Defaults to None, which returns a single (opportunistic) observation
+            per site.
         by_detect_prob : bool, default False
-            If True, use each species' a priori specified detection
-            probability to determine whether it is sampled. Can be combined
-            with `by_rel_abund` (see Notes).
+            If True, each individual's probability of being seen is scaled by
+            its species' detection probability (see Notes).
         save : bool, default False
             If True, saves results to file (ready for GDM input).
         site_survey_filepath : str, default None
@@ -1067,29 +1139,42 @@ class Sim:
         - ``abund=False, absen=False`` : presence-only data (only detected
           species are included, no zeros).
 
-        `by_rel_abund` and `by_detect_prob` may both be True at once, in which
-        case their effects combine multiplicatively: a species that is both
-        rare and hard to detect is less likely to be observed than either
-        factor alone would predict.
+        With scheme='sample', observations follow one of two standard models:
+
+        - effort given (structured surveys): binomial thinning. Each individual
+          is seen independently with probability p_s = effort * d_s (if
+          `by_detect_prob`; d_s = the species' detection probability), or
+          p_s = effort (otherwise), so reported counts are
+          C_s ~ Binomial(N_s, p_s). Abundant species are thus always more
+          likely to be observed. Without detection weighting, effort = 1
+          returns the complete census.
+        - effort None (opportunistic records): one reported individual per
+          survey, its species drawn in proportion to N_s * d_s (or N_s).
+
+        Zeros in the output (absen=True) mix true absences with present but
+        unobserved species, as in real data; compare against
+        `sim_obs(scheme='perfect')` to tell them apart.
         '''
         # handle sampling-scheme arguments
         assert scheme in ['perfect', 'sample']
         if survey_sites is not None:
-            assert isinstance(survey_sites, list)
-            assert np.all([isinstance(s, tuple) for s in survey_sites])
+            survey_sites = [tuple(map(float, s)) for s in np.asarray(survey_sites, dtype=float)]
+            assert np.all([len(s) == 2 for s in survey_sites])
+        # get the site-indices associated with the input survey sites
+        site_inds = self._get_site_indices(survey_sites)
+        n_surveys = len(site_inds)
+        # one effort value per survey site
         if effort is not None:
-            if isinstance(effort, int):
-                assert effort == 0 or effort == 1
-                effort = float(effort)
-            if isinstance(effort, float):
-                assert 0 <= effort <= 1
-                efforts = [effort] * len(self.comms)
+            if np.isscalar(effort):
+                assert 0 <= effort <= 1, f"effort must be in [0, 1]; got {effort}"
+                efforts = np.full(n_surveys, float(effort))
             else:
-                assert type(effort) in [list, tuple, np.ndarray]
-                assert len(effort) == len(self.sites)
-                assert np.all(effort >= 0)
-                assert np.all(effort <= 1)
-                efforts = effort
+                efforts = np.asarray(effort, dtype=float)
+                assert efforts.shape == (n_surveys,), (
+                    f"effort vector needs one value per survey site ({n_surveys}); "
+                    f"got shape {efforts.shape}")
+                assert np.all((efforts >= 0) & (efforts <= 1)), (
+                    f"efforts must be in [0, 1]; got range {efforts.min()} to {efforts.max()}")
         else:
             efforts = None
         if save:
@@ -1117,11 +1202,10 @@ class Sim:
                 label = ''
             print(f"\n\n\tSIMULATING {label}SAMPLING "
                   "AT SURVEY POINTS...\n\n")
-        # get the site-indices associated with the input survey sites
-        site_inds = self._get_site_indices(survey_sites)
-        # just take communities, if scheme is 'perfect'...
+        # just take (copies of) the communities, if scheme is 'perfect'...
+        # NOTE: copies, so that adding absences below can't alter the true communities
         if scheme == 'perfect':
-            obs = [self.comms[i] for i in site_inds]
+            obs = [dict(self.comms[i]) for i in site_inds]
         # ...otherwise, get list of simulated observations at each site
         elif scheme == 'sample':
             obs = []
@@ -1135,7 +1219,6 @@ class Sim:
                     effort = None
                 ob = self._sim_sample(comm=comm,
                                       effort=effort,
-                                      by_rel_abund=by_rel_abund,
                                       by_detect_prob=by_detect_prob,
                                      )
                 obs.append(ob)
@@ -1168,68 +1251,62 @@ class Sim:
     def _sim_sample(self,
                     comm: Dict[int, int],
                     effort: Optional[float] = None,
-                    by_rel_abund: bool = True,
                     by_detect_prob: bool = False,
                    ) -> Dict[int, int]:
         '''
-        simulate a sample of species observations from the community provided
-        using sampling arguments including effort (default to None, in which case
-        only a single 'opportunistic' sample is returned; otherwise constrained
-        to [0, 1]), and whether or not relative abundances and/or intrinsic
-        detection probabilities should influence species' observation probabilities
+        simulate the observations a virtual ecologist reports from one community
+
+        Two modes, matching the two standard observation models in the
+        biodiversity-survey literature:
+
+        1. Structured survey (effort given, in [0, 1]): 'binomial thinning'.
+           Every individual present is seen independently with probability
+               p_s = effort * d_s   (by_detect_prob=True; d_s = species' detection prob.)
+               p_s = effort         (otherwise)
+           so the reported count is C_s ~ Binomial(N_s, p_s), independently for
+           each species. Nothing is removed or double-counted, and abundant
+           species are automatically more likely to be detected at least once
+           (P(seen) = 1 - (1 - p_s)^N_s). This is the observation model of
+           N-mixture and occupancy models.
+           (e.g., N_s = 10, effort = 0.5, d_s = 0.4 -> p_s = 0.2, expected count 2)
+           Without detection weighting, effort = 1 returns the complete census.
+
+        2. Opportunistic record (effort None): a single reported individual,
+           whose species is drawn with probability proportional to N_s * d_s
+           (or N_s), i.e. one draw from the thinned point process of sightings
+           assumed by presence-only models.
+
+        NOTE: detection probability is a per-species constant (no site, observer,
+              or temporal variation), and there are no false positives
         '''
-        # get total number of individuals in the whole community
-        N = np.sum([*comm.values()])
-        # just return empty sample, if community is empty
-        if N == 0:
+        # species present and their abundances (communities hold only N >= 1)
+        spp_ids = np.array(list(comm.keys()), dtype=int)
+        counts = np.array(list(comm.values()), dtype=int)
+        assert np.all(counts >= 1), f"community holds non-positive abundances: {comm}"
+        # empty community -> empty sample
+        if counts.sum() == 0:
             return {}
+        # per-species detection probabilities (all 1 if detection isn't modelled)
+        if by_detect_prob:
+            d = np.array([self.spp[s].prob_detect for s in spp_ids], dtype=float)
+            assert not np.any(np.isnan(d)), ("by_detect_prob=True but some species "
+                                             "have no detection probability")
         else:
-            # copy the comm, for use as a counter object
-            counter = deepcopy(comm)
-            # create output object
-            sample = {}
-            # get vector of probs that a single sighting happens to be of each species
-            # (starts as all ones, then gets multiplied by needed values)
-            sp_probs = np.ones(len(comm))
-            # multiply by abundances (normalized to probs),
-            # if relative abundance needs to factor into sampling probs
-            if by_rel_abund:
-                sp_probs *= (np.array([*comm.values()])/(np.sum([*comm.values()])))
-            # mutliply by species' intrinsic detection probabilities, if needed
-            if by_detect_prob:
-                sp_probs *= np.array([self.spp[sp].prob_detect for sp in comm.keys()])
-            # now renormalize to probabilities that sum to 1
-            sp_probs = sp_probs/np.sum(sp_probs)
-            assert np.allclose(np.sum(sp_probs), 1)
-            # use effort and rarefaction to determine size of sample...
-            if effort is not None:
-                # NOTE: FOR NOW, ASSUMES SIMPLE LINEAR SCALING OF SAMPLE SIZE WITH EFFORT
-                n = int(np.round(N*effort, 0))
-            # ... or set it to 1, if effort is not provided and this is thus an
-            # 'opportunistic' sample
-            else:
-                n = 1
-            # loop over sample size, draw samp, and pop it from counter into sample
-            while np.sum([*sample.values()]) < n:
-                sp = np.random.choice([*comm.keys()], p=sp_probs)
-                if sp in counter:
-                    counter[sp] -= 1
-                    if counter[sp] == 0:
-                        del counter[sp]
-                    if sp in sample:
-                        sample[sp] += 1
-                    else:
-                        sample[sp] = 1
-                else:
-                    pass
-            # check all counts are <= full count in comm
-            for sp in sample:
-                assert sample[sp] <= comm[sp]
-            # check total sample size is correct
-            assert np.sum([*sample.values()]) == n
-            if effort is None:
-                assert np.sum([*sample.values()]) == 1
-            return sample
+            d = np.ones(len(counts))
+        if effort is not None:
+            # MODE 1: binomial thinning of every species' individuals
+            assert 0 <= effort <= 1, f"effort must be in [0, 1]; got {effort}"
+            observed = self._rng.binomial(counts, effort * d)
+        else:
+            # MODE 2: one opportunistic record, species chosen in proportion to
+            #         its expected number of sightings, N_s * d_s
+            w = counts * d
+            observed = np.zeros(len(counts), dtype=int)
+            if w.sum() > 0:
+                observed[self._rng.choice(len(counts), p=w / w.sum())] = 1
+        # reported counts can never exceed true counts
+        assert np.all(observed <= counts)
+        return {int(s): int(c) for s, c in zip(spp_ids, observed) if c > 0}
 
 
     def _convert_wide_to_long_survey_df(self,
@@ -1289,16 +1366,16 @@ class Sim:
         site_surv_mat = np.zeros((n_sites, n_spp+add_cols))
         # NOTE: add site column
         site_surv_mat[:, 0] = [*range(len(surveys))]
+        if survey_pts is None:
+            assert n_sites == self.n_sites, ("without survey points, surveys must "
+                                             "correspond one-to-one to Sim.sites")
         for i, survey in enumerate(surveys):
             # add x and y survey-point columns
-            if survey_pts is not None:
-                pt = survey_pts[i]
-            else:
-            # NOTE: sites are expressed as (i, j) matrix indices,
-            #       so flip them to express as (x, y) geographic coordinates)
-                pt = self.sites[i]
-            site_surv_mat[i, 1] = pt[1]
-            site_surv_mat[i, 2] = pt[0]
+            # NOTE: both survey points and Sim.sites are north-up (x, y)
+            #       coordinates, matching the GeoTIFF written by `_write_env_raster`
+            pt = survey_pts[i] if survey_pts is not None else self.sites[i]
+            site_surv_mat[i, 1] = pt[0]
+            site_surv_mat[i, 2] = pt[1]
             for j, abund in survey.items():
                 site_surv_mat[i, j+add_cols] = abund
         # convert counts to presences, if needed
@@ -1316,33 +1393,106 @@ class Sim:
                                                                )
         if save_site_surveys:
             site_surv_df.to_csv(site_survey_filepath, index=False)
-        print("\n\tSITE-DATA TABLE SAVED TO DISK.\n")
+            print("\n\tSITE-DATA TABLE SAVED TO DISK.\n")
         # create and save environmental raster
         if save_env_rast:
-            ydim, xdim = self.env.shape[1], self.env.shape[2]
-            n_bands = self.env.shape[0]
-            dtype = self.env.dtype
-            crs = 'EPSG:3857' # just a stand-in projected EPSG, to avoid CRS issues
-            transform = rio.transform.from_origin(0, ydim, 1, 1) # top-left corner
-            with rio.open(env_rast_filepath,
-                          'w',
-                          driver='GTiff',
-                          height=ydim,
-                          width=xdim,
-                          count=n_bands,
-                          dtype=dtype,
-                          crs=crs,
-                          transform=transform) as dst:
-                for n in range(n_bands):
-                    dst.write(self.env[n], n + 1)
-            print("\n\tENV RAST SAVED TO DISK.\n")
-        else:
-            print("\n\tENV RAST NOT SAVED.\n")
+            self._write_env_raster(env_rast_filepath)
         return site_surv_df
 
 
+    def _write_env_raster(self, env_rast_filepath: str) -> None:
+        '''
+        write the environmental layers to a multiband GeoTIFF whose georeferencing
+        matches the Sim's north-up coordinate convention (top-left corner at
+        (0, nrow), 1-unit cells), so that the (x, y) columns of output tables
+        extract the values of the cells their communities were simulated in
+        '''
+        ydim, xdim = self.env.shape[1], self.env.shape[2]
+        n_bands = self.env.shape[0]
+        # NOTE: just a stand-in projected EPSG, to avoid CRS issues
+        crs = 'EPSG:3857'
+        transform = rio.transform.from_origin(0, ydim, 1, 1)
+        with rio.open(env_rast_filepath,
+                      'w',
+                      driver='GTiff',
+                      height=ydim,
+                      width=xdim,
+                      count=n_bands,
+                      dtype=self.env.dtype,
+                      crs=crs,
+                      transform=transform) as dst:
+            for n in range(n_bands):
+                dst.write(self.env[n], n + 1)
+        print("\n\tENV RAST SAVED TO DISK.\n")
+
+
+    def draw_survey_sites(self,
+                          n: int,
+                          sampling_weights: Optional[rasterlike] = None,
+                          replace: bool = True,
+                          seed: Optional[int] = None,
+                         ) -> List[Tuple[float]]:
+        '''
+        Draw survey-site locations in continuous landscape space, optionally
+        geographically biased by a raster of relative sampling weights.
+
+        Cells are chosen with probability proportional to their weights, then
+        each survey is placed uniformly at random within its cell.
+
+        Parameters
+        ----------
+        n : int
+            Number of survey sites to draw.
+        sampling_weights : 2D np.ndarray or xarray.DataArray, or None, default None
+            Relative probability that a survey falls in each cell, with the same
+            shape as the landscape. Any non-negative scale is fine (weights are
+            normalized internally); 0 = never sampled. Examples: a rasterized road
+            network, human population density, or a distance-to-road decay
+            surface. If None, sites are spatially uniformly random.
+        replace : bool, default True
+            If True, several surveys may fall in the same cell (realistic for
+            opportunistic data). If False, at most one survey per cell.
+        seed : int or None, default None
+            If given, use an independent generator seeded with this value
+            (reproducible site sets); otherwise use the Sim's own generator.
+
+        Returns
+        -------
+        list of (x, y) tuples
+            Continuous survey coordinates (see the `Sim` docstring for the
+            coordinate convention), ready to pass to `sim_obs(survey_sites=...)`.
+        '''
+        rng = self._rng if seed is None else np.random.default_rng(seed)
+        nrow, ncol = self._dims
+        assert isinstance(n, (int, np.integer)) and n > 0, f"n must be a positive integer; got {n}"
+        # validate and flatten the sampling weights (row-major, like Sim.sites)
+        if sampling_weights is None:
+            w = np.ones(nrow * ncol)
+        else:
+            w = np.asarray(sampling_weights, dtype=float)
+            assert w.shape == self._dims, (
+                f"sampling_weights must have the landscape's shape {self._dims}; got {w.shape}")
+            assert not np.any(np.isnan(w)), (
+                f"sampling_weights contains {np.sum(np.isnan(w))} NaNs; set those cells "
+                "explicitly (e.g., 0 = never sampled)")
+            assert np.all(w >= 0), f"sampling_weights must be non-negative; min = {w.min()}"
+            assert w.sum() > 0, "sampling_weights are all zero"
+            w = w.ravel()
+        if not replace:
+            assert n <= np.sum(w > 0), (f"cannot draw {n} sites without replacement from "
+                                        f"{np.sum(w > 0)} cells with nonzero weight")
+        # STEP 1: choose cells in proportion to their weights
+        cells = rng.choice(nrow * ncol, size=n, replace=replace, p=w / w.sum())
+        rows, cols = np.divmod(cells, ncol)
+        # STEP 2: place each survey uniformly at random within its cell
+        # NOTE: y counts up from the bottom, whereas rows count down from the top
+        xs = cols + rng.random(n)
+        ys = (nrow - 1 - rows) + rng.random(n)
+        return [(float(x), float(y)) for x, y in zip(xs, ys)]
+
+
     def run_GDM(self,
-                surveys: Optional[List[Dict[int, int]]] = None,
+                surveys: Optional[pd.DataFrame] = None,
                 gdm_data_type: str = 'abun',
                 site_survey_filepath: str = 'lovebirds_site_survey.csv',
                 env_rast_filepath: str = 'lovebirds_env_rast.tif',
@@ -1376,11 +1526,11 @@ class Sim:
 
         Parameters
         ----------
-        surveys : list of dict, or None, default None
-            The per-site community data (each site's data being a
-            {species ID: abundance} dict) to run GDM on.
-            If None, uses the Sim's full set of complete, simulated
-            communities (`Sim.comms`).
+        surveys : pandas.DataFrame or None, default None
+            A wide-format site-by-species table, as returned by
+            `sim_obs(..., absen=True)` (columns 'site', 'x', 'y', 'spp0', ...).
+            If None, uses a perfect census of every cell
+            (`sim_obs(scheme='perfect')`).
         gdm_data_type : str, default 'abun'
             Either ``'abun'`` (abundance data) or ``'pres'``
             (presence/absence data).
@@ -1437,19 +1587,37 @@ class Sim:
         assert gdm_data_type in ['abun', 'pres']
         assert implementation in ['r', 'py']
         print(f"\n\nRUNNING GDM...\n\n")
-        # use the complete communities, if surveys were not provided
+        # use a perfect census of every cell, if surveys were not provided
         if surveys is None:
-            surveys = self.comms
-        # prep and save GDM input data
-        site_surv_df = self._prep_output_data(surveys=surveys,
-                                              survey_pts=None,
-                                              bio_data_type=gdm_data_type,
-                                              absen=True,
-                                              save_site_surveys=True,
-                                              site_survey_filepath=site_survey_filepath,
-                                              save_env_rast=True,
-                                              env_rast_filepath=env_rast_filepath,
-                                             )
+            surveys = self.sim_obs(scheme='perfect',
+                                   abund=(gdm_data_type == 'abun'),
+                                   absen=True,
+                                   verbose=False,
+                                   timeit=False,
+                                  )
+        assert isinstance(surveys, pd.DataFrame), "`surveys` must be a DataFrame from `sim_obs`"
+        assert list(surveys.columns[:3]) == ['site', 'x', 'y'], (
+            "`surveys` must be a wide-format site-by-species table, "
+            "i.e. the output of `sim_obs(..., absen=True)`")
+        spp_cols = [c for c in surveys.columns if c.startswith('spp')]
+        assert len(spp_cols) == self.gamma
+        site_surv_df = surveys.copy()
+        # convert counts to presences, if running GDM on presence-absence data
+        if gdm_data_type == 'pres':
+            site_surv_df[spp_cols] = np.clip(site_surv_df[spp_cols], a_min=None, a_max=1)
+        # NOTE: drop survey sites that recorded no species: they carry no
+        #       compositional information, but would add spurious maximal
+        #       dissimilarities (Bray-Curtis = 1) against every non-empty site,
+        #       and undefined ones (0/0) against each other
+        empty = site_surv_df[spp_cols].values.sum(axis=1) == 0
+        n_empty, n_tot = int(empty.sum()), len(site_surv_df)
+        assert n_empty < n_tot, "every survey site recorded zero species; cannot run GDM"
+        print(f"\tGDM: dropped {n_empty} of {n_tot} survey sites "
+              f"({100 * n_empty / n_tot:.1f}%) with no recorded species")
+        site_surv_df = site_surv_df.loc[~empty]
+        # save GDM input data
+        site_surv_df.to_csv(site_survey_filepath, index=False)
+        self._write_env_raster(env_rast_filepath)
         if implementation == 'r':
             if shutil.which("Rscript") is None:
                 warnings.warn("Rscript was not found on the system. "
@@ -1470,7 +1638,7 @@ class Sim:
             with as_file(r_script) as script_path:
                 R_cmd = ["Rscript",
                          "--vanilla",
-                         r_script,
+                         str(script_path),
                          site_survey_filepath,
                          env_rast_filepath,
                          abund,
@@ -1520,8 +1688,11 @@ class Sim:
         # by providing layers of all 0s
         n_lyrs_add = 3 - pca_rast_rescaled.shape[0]
         if n_lyrs_add > 0:
+            # NOTE: name of the layer dimension differs between the R ('band') and
+            #       Python ('component') implementations
+            lyr_dim = pca_rast_rescaled.dims[0]
             pca_rast_rescaled = xr.concat([pca_rast_rescaled,
-                    pca_rast_rescaled[:n_lyrs_add, :, :]*0], dim='band')
+                    pca_rast_rescaled[:n_lyrs_add, :, :]*0], dim=lyr_dim)
             # NOTE: update the 'long_name' field
             pca_rast_rescaled = pca_rast_rescaled.assign_attrs({'long_name':
                                                         ['PC1', 'PC2', 'PC3']})
@@ -1592,6 +1763,10 @@ class Sim:
         gs = fig.add_gridspec(80, 100)
 
         # plot environment rasters
+        # NOTE: extent puts the axes in landscape (x, y) coordinates (north up),
+        #       so that site points overlay correctly
+        nrow, ncol = self._dims
+        extent = (0, ncol, 0, nrow)
         axwidth = int(100/self.env.shape[0])-1
         for i, e in enumerate(self.env):
             ax = fig.add_subplot(gs[:20,
@@ -1600,6 +1775,7 @@ class Sim:
                             vmin=self._env_min_vals[i],
                             vmax=self._env_max_vals[i],
                             cmap=self._env_cmaps[i],
+                            extent=extent,
                            )
             plt.colorbar(img)
             # add survey sites
@@ -1630,13 +1806,14 @@ class Sim:
 
         # plot raster of observed alpha values at all surveyed cells
         ax = fig.add_subplot(gs[50:, :30])
-        survey_len_arr = np.ones(self.env[0, :, :].shape)*np.nan
-        for pt, survey in zip(self.sites, self.comms):
-            survey_len_arr[int(pt[0]), int(pt[1])] = len(survey)
-        survey_lengths = [len(survey) for survey in self.comms]
-        img = ax.imshow(survey_len_arr,
-                        vmin=min(survey_lengths),
-                        vmax=max(survey_lengths),
+        # number of species per community, laid back out on the landscape
+        # (communities are stored row-major, like the rasters, and hold only
+        # species with abundance >= 1)
+        alpha_arr = np.array([len(comm) for comm in self.comms]).reshape(self._dims)
+        img = ax.imshow(alpha_arr,
+                        vmin=alpha_arr.min(),
+                        vmax=alpha_arr.max(),
+                        extent=extent,
                        )
         plt.colorbar(img)
         ax.set_title('α-diversity at surveyed sites', size=14)
@@ -1716,27 +1893,18 @@ class Sim:
         '''
         # get species' niche
         niche = self.spp[sp].niche
-        # calculate map of expected distribution
-        expec = np.zeros(self.env[0, :, :].shape)
-        # calculate presence probability at all cells
-        for i in range(self.env[0, :, :].shape[0]):
-            for j in range(self.env[0, :, :].shape[1]):
-                prob = self._calc_pres_prob(env_vals=[e[i, j] for e in self.env],
-                                       niche=self.spp[sp].niche,
-                                       use_multivar_normal=self._use_multivar_normal_niche,
-                                       prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
-                                      )
-                expec[i, j] = prob
-        # calculate map of all pixels where species is observed
-        # (setting pixels without communities to NaNs)
-        obser = np.zeros(self.env[0, :, :].shape)
-        for pt, survey in zip(self.sites, self.comms):
-            if sp in survey:
-                obser[int(pt[0]), int(pt[1])] = survey[sp]
-        for i in range(self.env[0, :, :,].shape[0]):
-            for j in range(self.env[0, :, :].shape[1]):
-                if (i+0.5, j+0.5) not in self.sites:
-                    obser[i, j] = np.nan
+        mus = np.array([[n[0] for n in niche]])
+        sigmas = np.array([[n[1] for n in niche]])
+        # calculate map of expected distribution (presence probability at all
+        # cells, using the same function the communities were simulated from)
+        site_env = np.stack([e.ravel() for e in self.env], axis=1)
+        expec = _pres_prob_matrix(site_env, mus, sigmas,
+                                  use_multivar_normal=self._use_multivar_normal_niche,
+                                  prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
+                                 )[:, 0].reshape(self._dims)
+        # calculate map of cells where the species is present (0/1)
+        # (communities are stored row-major, like the rasters)
+        obser = np.array([float(sp in comm) for comm in self.comms]).reshape(self._dims)
         # plot both
         show_fig = False
         if expec_ax is None or obser_ax is None:
@@ -1844,6 +2012,9 @@ def run_demo(dims=(10,10),
     PROB_PRES_THRESH_ROUND_TO_1 = None
     MAX_POISSON_LAMBDA_ACROSS_SPP = 1000
     GDM_DATA_TYPE = 'abun'
+    # NOTE: the global seed is still needed for nlmpy, which builds the demo's
+    #       landscapes with numpy's global generator; the Sim gets the same seed
+    #       for its own generator below
     if seed is not None:
         np.random.seed(seed)
     # param to determine number of species on whole landscape
@@ -1891,6 +2062,7 @@ def run_demo(dims=(10,10),
               max_poisson_lambda_across_spp=MAX_POISSON_LAMBDA_ACROSS_SPP,
               max_poisson_lambdas=MAX_POISSON_LAMBDAS,
               detect_probs=DETECT_PROBS,
+              seed=seed,
               verbose=VERBOSE,
               debug=DEBUG,
               timeit=TIMEIT,
