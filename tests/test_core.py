@@ -78,16 +78,62 @@ def test_univariate_and_mvn_agree_when_K_is_1():
 # species
 ##########
 
-def test_niche_sigmas_in_bounds_and_decrease_with_turnover_slope(sim):
-    for k in range(sim._n_lyrs):
-        sd_k = sim._env_stds[k]
-        sig = np.array([sim.spp[s].niche[k][1] for s in sim.spp]) / sd_k
-        assert np.all(sig >= sim.min_niche_sigma - 1e-12)
-        assert np.all(sig <= sim.max_niche_sigma + 1e-12)
-        # steeper turnover at a species' niche centre -> narrower niche
-        slopes = np.array([sim.fenvs[k]._get_approx_slope(sim.spp[s].niche[k][0]) for s in sim.spp])
-        order = np.argsort(slopes)
-        assert np.all(np.diff(sig[order]) <= 1e-12)
+def test_niche_widths_respect_floor_without_a_spike():
+    # truncated (not clipped) lognormal: all s >= floor, and no pile-up at it;
+    # median near niche_s_median (truncation trims only a tiny lower tail)
+    s = make_sim(gamma=2000, niche_s_median=0.1, niche_s_logsd=0.5, niche_s_min=0.05)
+    w = np.array([[n[1] for n in s.spp[i].niche] for i in s.spp])
+    assert np.all(w >= 0.05 * (1 - 1e-9))
+    assert np.mean(w < 0.05 * 1.01) < 0.01
+    assert 0.09 < np.median(w) < 0.12
+
+
+def _sim_with_fixed_niches(fenvs, mus, width=0.1):
+    """Sim on the test landscape whose species' niches are overwritten by hand"""
+    s = make_sim(gamma=len(mus), fenvs=fenvs)
+    for i, mu in enumerate(mus):
+        s.spp[i].niche = [(m, width) for m in mu]
+    return s
+
+
+def test_flat_spline_does_not_filter_species():
+    # an all-zero f(Env) maps every value to 0, so that layer can't sort species
+    fenvs = make_fenvs()
+    fenvs[2] = fEnv(id=2, knots=[0.0, 0.25, 0.5, 0.75, 1.0], coeffs=[0, 0, 0, 0, 0, 0])
+    s = _sim_with_fixed_niches(fenvs, [[0.5, 0.5, 0.1]])
+    site_env = np.array([[0.5, 0.5, 0.1], [0.5, 0.5, 0.9]])
+    P = s._pres_probs(site_env)
+    assert np.isclose(P[0, 0], P[1, 0]) and np.isclose(P[0, 0], 1.0)
+
+
+def test_same_raw_step_costs_more_where_spline_is_steep():
+    # layer 0's f(Env) is steep at its low end and flat at its high end, so a
+    # 0.05 step away from a niche centre lowers suitability more near 0.1 than
+    # near 0.9 (i.e., effective raw niche width ~ s / slope)
+    s = _sim_with_fixed_niches(make_fenvs(), [[0.1, 0.5, 0.5], [0.9, 0.5, 0.5]])
+    P = s._pres_probs(np.array([[0.15, 0.5, 0.5], [0.95, 0.5, 0.5]]))
+    assert P[0, 0] < P[1, 1]
+
+
+def test_spline_height_sets_layer_influence():
+    # doubling a spline's coefficients doubles its height (and slopes), so the
+    # same raw step away from the niche centre costs more suitability
+    lo = make_fenvs()
+    hi = make_fenvs()
+    hi[2] = fEnv(id=2, knots=[0.0, 0.25, 0.5, 0.75, 1.0], coeffs=[2, 2, 2, 2, 2, 0])
+    site = np.array([[0.5, 0.5, 0.6]])
+    P_lo = _sim_with_fixed_niches(lo, [[0.5, 0.5, 0.5]])._pres_probs(site)[0, 0]
+    P_hi = _sim_with_fixed_niches(hi, [[0.5, 0.5, 0.5]])._pres_probs(site)[0, 0]
+    assert P_hi < P_lo
+
+
+def test_env_outside_spline_range_raises():
+    # splines must span every environmental value a Sim sees (current and future)
+    s = make_sim()
+    env = make_env()
+    env[0] = env[0] + 0.5
+    with pytest.raises(AssertionError, match="extend its knots"):
+        s.update_env(env)
 
 
 def test_niche_centres_scale_with_layer_units():
@@ -238,7 +284,10 @@ def test_detect_probs_modes():
 def test_low_detectability_species_are_undersampled():
     # with detection weighting, a species with d = 0.01 should be sampled far less
     # (relative to its abundance) than one with d = 1
-    s = make_sim(gamma=2, detect_probs=np.array([1.0, 0.01]), max_poisson_lambdas=np.array([40.0, 40.0]))
+    # NOTE: very broad niches, so both species occur nearly everywhere (the test
+    #       is about detection, not about whether the species occur)
+    s = make_sim(gamma=2, detect_probs=np.array([1.0, 0.01]), max_poisson_lambdas=np.array([40.0, 40.0]),
+                 niche_s_median=5.0, niche_s_min=1.0)
     census = s.sim_obs(scheme="perfect")
     samp = s.sim_obs(scheme="sample", effort=0.2, by_detect_prob=True)
     frac = samp[["spp0", "spp1"]].values.sum(axis=0) / census[["spp0", "spp1"]].values.sum(axis=0)
@@ -325,6 +374,35 @@ def test_run_gdm_on_census_by_default(sim, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     fits, pca = sim.run_GDM(implementation="py")
     assert len(fits) > 0
+
+
+def test_gdm_input_knot_basis_contains_true_fenv():
+    # on the input knots at degree order - 1, GDM's I-spline basis spans the
+    # same space as f(Env)'s, so some non-negative weights reproduce each
+    # input curve exactly (otherwise GDM couldn't recover it even from perfect data)
+    from scipy.optimize import nnls
+    from lovebirds import pygdm
+    for f in make_fenvs():
+        pred = pygdm.IsplinePredictor(f.x, degree=f.order - 1, knots=f.knots)
+        assert pred.n_basis == len(f.coeffs)
+        B = pred.basis(f.x)
+        w, _ = nnls(B, f.y)
+        assert np.allclose(B @ w, f.y, atol=1e-8)
+
+
+def test_gdm_input_knots_reject_sites_outside_knots():
+    from lovebirds import pygdm
+    with pytest.raises(AssertionError, match="outside the knots"):
+        pygdm.IsplinePredictor(np.array([0.2, 1.3]), degree=2, knots=[0, 0.5, 1])
+
+
+def test_gdm_knots_input_spans_fenv_range(sim, tmp_path, monkeypatch):
+    # with input knots, fitted curves are traced over each f(Env)'s full x-range
+    monkeypatch.chdir(tmp_path)
+    fits, _ = sim.run_GDM(implementation="py", gdm_knots="input")
+    for i, f in enumerate(sim.fenvs, start=1):
+        x = fits[f"x.env_rast_{i}"]
+        assert np.isclose(x.min(), f._x_min) and np.isclose(x.max(), f._x_max)
 
 
 ###########################

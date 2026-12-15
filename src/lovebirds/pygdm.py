@@ -35,6 +35,25 @@ from sklearn.decomposition import PCA
 # I-spline basis construction (Ramsay 1988 monotone regression splines)
 # --------------------------------------------------------------------------
 
+def _build_knot_vector_from_knots(knots, degree):
+    """
+    Build a clamped B-spline knot vector on user-given knots: the first and
+    last knots bound the spline's range (each repeated degree + 1 times, which
+    pins the basis down at the ends) and the rest are interior knots. Gives
+    len(knots) - 2 + degree + 1 basis functions.
+    e.g., knots [0, .25, .5, .75, 1] at degree 2 -> 6 basis functions, the same
+    spline space as lovebirds' order-3 I-splines (and their 6 coefficients)
+    """
+    knots = np.asarray(knots, dtype=float)
+    assert knots.ndim == 1 and len(knots) >= 2, f"need >= 2 knots; got {knots}"
+    assert np.all(np.diff(knots) >= 0) and knots[-1] > knots[0], (
+        f"knots must be non-decreasing and span a positive range; got {knots}")
+    lo, hi = knots[0], knots[-1]
+    t = np.concatenate((np.repeat(lo, degree + 1), knots[1:-1],
+                        np.repeat(hi, degree + 1)))
+    return t, lo, hi, degree
+
+
 def _build_knot_vector(x_ref, n_basis, degree=3):
     """
     Build a clamped B-spline knot vector such that the resulting B-spline
@@ -100,9 +119,23 @@ class IsplinePredictor:
     """Holds the fitted knot vector for one environmental predictor and can
     evaluate its I-spline basis at arbitrary values (sites or raster cells)."""
 
-    def __init__(self, site_values, n_basis=3, degree=3):
-        self.n_basis = n_basis
-        self.t, self.lo, self.hi, self.degree = _build_knot_vector(site_values, n_basis, degree)
+    def __init__(self, site_values, n_basis=3, degree=3, knots=None):
+        if knots is None:
+            # GDM default: n_basis functions, interior knots at data quantiles
+            self.n_basis = n_basis
+            self.t, self.lo, self.hi, self.degree = _build_knot_vector(site_values, n_basis, degree)
+        else:
+            # user-given knots (n_basis is then implied by knots and degree)
+            self.t, self.lo, self.hi, self.degree = _build_knot_vector_from_knots(knots, degree)
+            self.n_basis = len(self.t) - self.degree - 1
+            # NOTE: the basis clips values beyond [lo, hi], which would
+            #       silently saturate them, so fail loudly instead
+            sv = np.asarray(site_values, dtype=float)
+            sv = sv[np.isfinite(sv)]
+            tol = 1e-9 * max(1.0, self.hi - self.lo)
+            assert np.all((sv >= self.lo - tol) & (sv <= self.hi + tol)), (
+                f"site values span [{sv.min()}, {sv.max()}], outside the "
+                f"knots' range [{self.lo}, {self.hi}]")
 
     def basis(self, x_eval):
         return _ispline_basis_matrix(x_eval, self.t, self.degree, self.n_basis, self.lo, self.hi)
@@ -172,7 +205,7 @@ def _fit_gdm(X_spline, y, max_iter=100, tol=1e-7, inner_iters=5, eps=1e-6):
 # --------------------------------------------------------------------------
 
 def run_GDM(site_table, env_raster, abund=True, geo=False, n_splines=3,
-            curve_points=200, max_iter=100):
+            curve_points=200, max_iter=100, knots=None, degree=3):
     """
     Port of the core GDM workflow (geo=FALSE case).
 
@@ -193,7 +226,17 @@ def run_GDM(site_table, env_raster, abund=True, geo=False, n_splines=3,
         (matches the requested default).
     n_splines : int
         Number of I-spline basis functions per environmental predictor
-        (gdm default is 3).
+        (gdm default is 3), with interior knots at quantiles of the site
+        values. Ignored if `knots` is given.
+    knots : list of vectorlike or None
+        If given, one knot array per raster band (first and last knots
+        bounding the spline's range); the I-spline basis is built on exactly
+        these knots, so the number of basis functions is
+        len(knots) - 2 + degree + 1. Every site value must fall within its
+        band's knot range.
+    degree : int
+        Degree of the B-splines whose integrals form the I-spline basis
+        (an order-k I-spline in lovebirds' f(Env) corresponds to degree k-1).
     curve_points : int
         Number of points used to trace each fitted isplineExtract curve.
     max_iter : int
@@ -243,13 +286,17 @@ def run_GDM(site_table, env_raster, abund=True, geo=False, n_splines=3,
     env_vals = env_at_sites.values  # (n_bands, n_sites)
 
     # --- build per-predictor I-spline objects ---
+    if knots is not None:
+        assert len(knots) == n_bands, (
+            f"need one knot array per band ({n_bands}); got {len(knots)}")
     predictors = [
-        IsplinePredictor(env_vals[j, :], n_basis=n_splines, degree=3)
+        IsplinePredictor(env_vals[j, :], n_basis=n_splines, degree=degree,
+                         knots=None if knots is None else knots[j])
         for j in range(n_bands)
     ]
 
     # --- transform each site's environmental values into I-spline space ---
-    # site_basis[j] has shape (n_sites, n_splines)
+    # site_basis[j] has shape (n_sites, n_basis of predictor j)
     site_basis = [predictors[j].basis(env_vals[j, :]) for j in range(n_bands)]
 
     # --- build pairwise design matrix and response ---
@@ -266,11 +313,12 @@ def run_GDM(site_table, env_raster, abund=True, geo=False, n_splines=3,
         sb = site_basis[j]
         diffs = np.abs(sb[[a for a, b in pairs], :] - sb[[b for a, b in pairs], :])
         X_blocks.append(diffs)
-    X_spline = np.concatenate(X_blocks, axis=1)  # (n_pairs, n_bands*n_splines)
+    X_spline = np.concatenate(X_blocks, axis=1)  # (n_pairs, total n_basis)
 
     # --- fit ---
     intercept, beta = _fit_gdm(X_spline, y, max_iter=max_iter)
-    beta_blocks = np.split(beta, n_bands)
+    # split coefficients back into per-band blocks (bands may differ in n_basis)
+    beta_blocks = np.split(beta, np.cumsum([p.n_basis for p in predictors])[:-1])
 
     # --- isplineExtract equivalent ---
     ispline_cols = {}

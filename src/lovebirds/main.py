@@ -143,7 +143,8 @@ def _pres_prob_matrix(env_vals: np.ndarray,
     env_vals : np.ndarray, shape (n_sites, K)
         Environmental values at each site.
     mus, sigmas : np.ndarray, shape (n_spp, K)
-        Species' niche centres and widths (native units of each layer).
+        Species' niche centres and widths, in the same units as env_vals
+        (in a Sim, all are on the spline-scaled axes; see `Sim._pres_probs`).
     use_multivar_normal : bool, default False
         How the K axes are combined (see STEP 3 below).
     prob_pres_thresh_round_to_1 : float or None, default None
@@ -243,6 +244,9 @@ class fEnv:
                 ) -> None:
         self.knots = np.array(knots)
         self.coeffs = np.array(coeffs)
+        # NOTE: stored so GDM can be fitted on the same spline family (an
+        #       order-k I-spline integrates a degree-(k-1) B-spline)
+        self.order = order
         # validate and process args
         assert np.all((self.knots[1:] - self.knots[:-1]) >= 0), ("knots "
                                                        "must be ordered "
@@ -251,6 +255,16 @@ class fEnv:
                                         "be 1 greater than number of knots.")
         assert self.coeffs[-1] == 0, ("to ensure slope of 0 at high end of "
                                 "f(Env), the final coefficient must be 0.0.")
+        # NOTE: the knots must span a positive environmental range: the spline
+        #       defines the full environmental space intended for the simulation
+        #       (e.g., a layer that starts all-zero but will grow still needs a
+        #       spline spanning its future values, not one on [0, 0])
+        assert self.knots[-1] > self.knots[0], ("knots must span a positive "
+            f"environmental range; got [{self.knots[0]}, {self.knots[-1]}]")
+        # NOTE: non-negative coefficients make f(Env) monotonic non-decreasing
+        #       (each I-spline basis function rises from 0 to 1)
+        assert np.all(self.coeffs >= 0), ("all coeffs must be non-negative; "
+                                          f"got {self.coeffs}")
         # space environmental values evenly between 0 and 1000, if not provided
         if env_x_vals is None:
             env_x_vals = np.linspace(np.min(self.knots),
@@ -290,9 +304,6 @@ class fEnv:
         self.y_gdm_fit = None
         # total range of the environmental gradient
         self._x_range = np.max(self.x) - np.min(self.x)
-        # get min and max slope values
-        self._slope_min = np.min((self.y[1:]-self.y[:-1])/(self.x[1:]-self.x[:-1]))
-        self._slope_max = np.max((self.y[1:]-self.y[:-1])/(self.x[1:]-self.x[:-1]))
 
 
     def _make_fEnv(self,
@@ -337,24 +348,39 @@ class fEnv:
         return isplines
 
 
-    def _get_approx_slope(self,
-                         x: numerical,
-                        ) -> float:
+    def transform(self,
+                  x: Union[numerical, np.ndarray],
+                 ) -> np.ndarray:
         '''
-        calculate simple local approximation of slope at value x
-        (NOTE: for values of x that fall  below or above the
-        minimum and maximum x values specified on the f(Env) function,
-        the values returned are simply the slopes at the minimum and
-        maximum x values)
+        Map environmental values onto this f(Env)'s y-axis (the 'spline-scaled'
+        axis), along which species' niche distances are measured.
+
+        Stretches of the environmental axis where f(Env) is steep get stretched
+        out (small environmental differences become large distances), and
+        stretches where it is flat get squashed together (even large
+        environmental differences become small distances). The curve's total
+        height therefore sets how much this layer can sort species overall.
+        Heights are unbounded (>= 0), in the units of GDM's partial ecological
+        distances, so GDM-fitted splines can be used as inputs directly.
+
+        Values are interpolated from the dense (x, y) grid computed at
+        construction. Any value outside the spline's x-range raises an error,
+        because f(Env) says nothing about turnover beyond the range it is
+        defined on: the knots must span the full environmental space intended
+        for the simulation, current and future (a landscape may occupy only
+        part of it at first, then shift into the rest).
         '''
-        assert pd.notnull(x), "x must not be null"
-        assert not np.isinf(x), "x must not be infinite"
-        ind = np.argmin(np.abs(self.x - x))
-        assert ind>=0 and ind<= len(self.x-1)
-        ind_lo, ind_hi = np.clip([ind-1, ind+1], a_min=0, a_max=len(self.x)-1)
-        Δx = self.x[ind_hi] - self.x[ind_lo]
-        Δy = self.y[ind_hi] - self.y[ind_lo]
-        return Δy/Δx
+        x = np.asarray(x, dtype=float)
+        assert not np.any(np.isnan(x)), "x must not contain NaNs"
+        # NOTE: small tolerance for floating-point error at the range limits
+        tol = 1e-9 * max(1.0, self._x_range)
+        out_lo, out_hi = x < self._x_min - tol, x > self._x_max + tol
+        assert not (np.any(out_lo) or np.any(out_hi)), (
+            f"f(Env) {self.id} is defined on [{self._x_min}, {self._x_max}], but "
+            f"{np.sum(out_lo)} value(s) fall below it (min {np.min(x)}) and "
+            f"{np.sum(out_hi)} above it (max {np.max(x)}); extend its knots to "
+            "cover every environmental value the Sim will see")
+        return np.interp(x, self.x, self.y)
 
 
     def _add_GDM_fit(self,
@@ -419,10 +445,10 @@ class Species:
     Parameters
     ----------
     niche : list of vectorlike
-        One (mu, sigma) pair per environmental layer, defining the mean and
-        standard deviation of the species' Gaussian niche along that
-        environmental axis (in the native units of that environmental
-        layer).
+        One (mu, s) pair per environmental layer: the species' niche centre
+        (in the native units of that environmental layer) and its intrinsic
+        niche width (in the units of that layer's f(Env) y-axis, i.e. measured
+        along the spline-scaled axis; see `fEnv.transform`).
     max_poisson_lambda : float
         The Poisson lambda used to draw abundance at a location where the
         species' probability of presence equals 1.0 (a ceiling on expected
@@ -485,17 +511,25 @@ class Sim:
     gamma : int
         Total number of species in the regional species pool
         (i.e., 'inventory diversity', sensu Whittaker).
-    min_niche_sigma : float, default 0.001
-        Minimum niche breadth (in standard-deviation units of the
-        relevant environmental layer) that any species can have on any axis.
-    max_niche_sigma : float, default 0.1
-        Maximum niche breadth (in standard-deviation units) that any species
-        can have on any axis. If None, defaults, for each landscape layer, to half
-        of that layer's environmental range.
-    use_multivar_normal_niche : bool, default False
-        If True, model species' niches as a joint multivariate normal
-        across all environmental axes, rather than as a product of
-        independent univariate normals.
+    niche_s_median : float, default 0.1
+        Median of the lognormal distribution from which each species'
+        intrinsic niche width s is drawn, independently for every species and
+        every environmental layer. In the units of the f(Env) y-axes (niche
+        distances are measured along the spline-scaled axes; see
+        `fEnv.transform`). A species' effective niche width in raw
+        environmental units is then roughly s / (slope of f(Env) at its niche
+        centre): narrow where turnover is steep, broad where it is flat.
+    niche_s_logsd : float, default 0.5
+        Standard deviation of log(s).
+    niche_s_min : float, default 0.02
+        Floor on s. The lognormal is truncated here (values are drawn from the
+        truncated distribution, not clipped, so no spike piles up at the
+        floor), to avoid species too specialized to occur anywhere.
+    use_multivar_normal_niche : bool, default True
+        If True (default), treat each species' niche as one multivariate
+        normal across all spline-scaled axes (presence probability
+        P(chi2_K >= sum_k z_k^2)). If False, combine per-axis two-tailed
+        probabilities by their geometric mean.
     prob_pres_thresh_round_to_1 : float or None, default None
         If provided, any computed presence probability at or above this
         threshold is rounded up to 1.0.
@@ -556,9 +590,10 @@ class Sim:
                  env: List[rasterlike],
                  fenvs: list[Type[fEnv]],
                  gamma: int,
-                 min_niche_sigma: float = 0.001,
-                 max_niche_sigma: float = 0.1,
-                 use_multivar_normal_niche: bool = False,
+                 niche_s_median: float = 0.1,
+                 niche_s_logsd: float = 0.5,
+                 niche_s_min: float = 0.02,
+                 use_multivar_normal_niche: bool = True,
                  prob_pres_thresh_round_to_1: Optional[float] = None,
                  max_poisson_lambdas: Optional[vectorlike] = None,
                  max_poisson_lambda_across_spp: int = 1000,
@@ -587,13 +622,14 @@ class Sim:
         self._n_lyrs = len(env)
         self._dims = env[0].shape
         # store fixed params
-        self.min_niche_sigma = min_niche_sigma
-        self.max_niche_sigma = max_niche_sigma
+        assert niche_s_median > 0 and niche_s_logsd > 0 and niche_s_min > 0, (
+            "niche_s_median, niche_s_logsd, and niche_s_min must all be > 0")
+        self.niche_s_median = niche_s_median
+        self.niche_s_logsd = niche_s_logsd
+        self.niche_s_min = niche_s_min
         self.max_poisson_lambda_across_spp = max_poisson_lambda_across_spp
         assert len(fenvs) == self._n_lyrs
         self.fenvs = fenvs
-        self._fenvs_slope_min = np.min([s._slope_min for s in self.fenvs])
-        self._fenvs_slope_max = np.max([s._slope_max for s in self.fenvs])
         self.gamma = gamma
         # set the environment
         self.update_env(env,
@@ -640,14 +676,14 @@ class Sim:
                    verbose: Optional[bool] = None,
                    timeit: Optional[bool] = None,
                    debug: Optional[bool] = None,
-                   recalc_std: bool = False,
                   ) -> None:
         '''
         Replace the Sim's environmental layers, to simulate
         environmental change, then re-simulate.
 
-        Note: Defaults to not updating the standard deviation of the layers
-              (which are used to rescale species niche widths).
+        Species' niches stay fixed. Every new value must still fall within its
+        layer's f(Env) x-range (see `fEnv.transform`), so splines must be
+        defined over the full environmental space intended for the simulation.
         Note: Only resimulates community composition if the environment
               has actually changed.
 
@@ -665,11 +701,6 @@ class Sim:
         debug : bool or None, default None
             If True, print debugging information. If None, uses the Sim's
             stored `_debug` setting.
-        recalc_std : bool, default False
-            If True, recalculate each layer's standard deviation (used to
-            rescale species' niche widths) from the new environment. If
-            False, the standard deviations of the original environment
-            are retained even though the environment itself is updated.
 
         Returns
         -------
@@ -691,16 +722,16 @@ class Sim:
         assert not np.any(np.isnan(env_arr)), (
             f"environment contains {np.sum(np.isnan(env_arr))} NaN values; "
             "fill or crop them before simulating")
+        # every layer must lie within its f(Env)'s defined range
+        # (transform raises an informative error otherwise)
+        for fenv, e in zip(self.fenvs, env_arr):
+            fenv.transform(e)
         # check if the environment is different
         env_changed = hasattr(self, 'env') and (not np.array_equal(self.env, env_arr))
         # store the environment as an (n_layers, nrow, ncol) array
         self.env = env_arr.reshape(self._n_lyrs, *self._dims)
         self._env_min_vals = [np.min(e) for e in self.env]
         self._env_max_vals = [np.max(e) for e in self.env]
-        # set the environmetn's standard deviation, if doesn't yet exist and/or
-        # if recalc_std is True
-        if not hasattr(self, '_env_stds') or recalc_std:
-            self._env_stds = [np.std(e) for e in self.env]
         # redraw communities, if the environment has changed
         if env_changed:
             self._sim_comms(verbose=verbose, timeit=timeit, debug=debug)
@@ -784,13 +815,35 @@ class Sim:
                          ) -> None:
         '''
         create a dict of all species' ecological niches
-        (i.e., μ and σ values for all environmental layers)
+        (i.e., niche centres μ and intrinsic widths s for all environmental layers)
         '''
         # draw species' niche centers from the (standardized) niche KDE, then
         # back-transform them to each layer's native units
-        spp_mus_std = self._niche_kde.sample(self.gamma,
-                            random_state=int(self._rng.integers(2**31 - 1)))
-        spp_mus = spp_mus_std * self._kde_sds + self._kde_means
+        # NOTE: the KDE's smoothing reaches beyond the data, so some draws can
+        #       fall outside a spline's defined x-range, where f(Env) (and so
+        #       niche distance) is undefined; those species are redrawn (rather
+        #       than clipped, which would pile centres up at the range edges),
+        #       preserving the KDE's shape within the range. Centres may still
+        #       fall in parts of a spline's range the current landscape doesn't
+        #       reach (e.g., anticipated future conditions)
+        lo = np.array([f._x_min for f in self.fenvs])
+        hi = np.array([f._x_max for f in self.fenvs])
+        spp_mus = np.full((self.gamma, self._n_lyrs), np.nan)
+        todo = np.arange(self.gamma)
+        for attempt in range(1000):
+            draws = (self._niche_kde.sample(len(todo),
+                        random_state=int(self._rng.integers(2**31 - 1)))
+                     * self._kde_sds + self._kde_means)
+            spp_mus[todo] = draws
+            ok = np.all((draws >= lo) & (draws <= hi), axis=1)
+            todo = todo[~ok]
+            if len(todo) == 0:
+                break
+        # NOTE: fail loudly rather than clip: this can only happen if the
+        #       splines are badly misspecified relative to the landscape
+        assert len(todo) == 0, (f"{len(todo)} niche centres still outside the "
+            "splines' x-ranges after 1000 redraws; check that each spline's "
+            "knots span its layer's values")
 
         # draw species' lambdas for Poisson distributions determining survey
         # results (will be multiplied by probability of presence at a location, so
@@ -824,78 +877,90 @@ class Sim:
             assert detect_probs.shape == (self.gamma,)
             assert np.all(detect_probs >= 0)
             assert np.all(detect_probs <= 1)
-        # the slope-to-niche-width mapping below divides by this range
-        assert self._fenvs_slope_max > self._fenvs_slope_min, (
-            "all f(Env) functions have one identical constant slope, so niche "
-            "widths cannot be derived from turnover slopes")
-        # use inverse of f(Env) slope at each μ to draw each σ
-        # (following a rationale derived independently but that aligns with
-        # Bush et al. 2019)
+        # draw each species' intrinsic niche width s on each layer
+        # NOTE: lognormal (non-negative, right-skewed: most species moderate,
+        #       a few broad generalists and a few narrow specialists), drawn
+        #       independently per species and per layer, so that species differ
+        #       in their sensitivity to particular environmental conditions
+        # NOTE: s is measured along the spline-scaled axes, so a species'
+        #       effective niche width in raw environmental units is roughly
+        #       s / (f(Env) slope at its niche centre): the turnover function
+        #       still narrows niches where it is steep (cf. Bush et al. 2019),
+        #       and its total height sets how strongly the layer sorts species
+        spp_s = self._draw_truncated_lognormal(size=(self.gamma, self._n_lyrs))
         spp = {}
-        for s, mus in zip(range(self.gamma), spp_mus):
-            niche = []
-            for i, mu in enumerate(mus):
-                slope = self.fenvs[i]._get_approx_slope(mu)
-                # use min-max scaling to determine slope proportional position
-                # between min and max slope values, then remap to interval between
-                # user-specified max and min niche widths
-                slope_prop = ((slope - self._fenvs_slope_min)/
-                              (self._fenvs_slope_max - self._fenvs_slope_min))
-                # NOTE: max niche width defaults to half the range of this
-                #       environmental layer if not user-specified (converted to
-                #       SD units, like min_niche_sigma and max_niche_sigma)
-                if self.max_niche_sigma is None:
-                    max_sigma_i = ((self._env_max_vals[i] - self._env_min_vals[i])
-                                   / 2 / self._env_stds[i])
-                else:
-                    max_sigma_i = self.max_niche_sigma
-                sigma = max_sigma_i - (
-                        slope_prop*(max_sigma_i - self.min_niche_sigma))
-                sigma = np.clip(sigma,
-                                a_min=self.min_niche_sigma,
-                                a_max=max_sigma_i,
-                               )
-                # now rescale sigma (currently expressed in standard deviations)
-                # to the native distribution of the environmental layer (by
-                # multiplying by its standard deviation)
-                sigma_scaled = sigma * self._env_stds[i]
-                niche.append((mu, sigma_scaled))
-                # now multiply that by the standard deviation of the
-                # environmental layer
-            # create and save the Species
-            sp = Species(niche=niche,
-                         max_poisson_lambda=max_poisson_lambdas[s],
-                         prob_detect=detect_probs[s],
-                        )
-            spp[s] = sp
+        for s in range(self.gamma):
+            niche = [(spp_mus[s, i], spp_s[s, i]) for i in range(self._n_lyrs)]
+            spp[s] = Species(niche=niche,
+                             max_poisson_lambda=max_poisson_lambdas[s],
+                             prob_detect=detect_probs[s],
+                            )
         self.spp = spp
 
 
-    def _calc_pres_prob(self,
-                        env_vals: vectorlike,
-                        niche: Tuple[float],
-                        use_multivar_normal: bool = False,
-                        prob_pres_thresh_round_to_1: Optional[float] = None,
-                       ) -> float:
+    def _draw_truncated_lognormal(self, size) -> np.ndarray:
         '''
-        for a location described by the given environmental values,
-        calculate the probability of presence of a species with the given niche
-        (single-site, single-species wrapper around `_pres_prob_matrix`)
+        Draw niche widths s from a lognormal(median = niche_s_median,
+        log-SD = niche_s_logsd) truncated below at niche_s_min.
+
+        Works by inverse-CDF sampling: the floor corresponds to some
+        cumulative probability F_min of the untruncated lognormal, so drawing
+        uniform values on [F_min, 1] and mapping them back through the
+        lognormal's quantile function yields draws only above the floor, with
+        the distribution's shape there unchanged (rather than clipping, which
+        would pile a spike of species up at exactly the floor).
+        e.g., median 0.1, log-SD 0.5, floor 0.02: F_min = Phi(ln(0.2)/0.5)
+        = Phi(-3.2) ~ 0.0007, so the truncation trims only ~0.07% of the tail
         '''
-        mus = np.array([[n[0] for n in niche]])
-        sigmas = np.array([[n[1] for n in niche]])
-        prob = _pres_prob_matrix(np.array([env_vals], dtype=float), mus, sigmas,
-                                 use_multivar_normal=use_multivar_normal,
-                                 prob_pres_thresh_round_to_1=prob_pres_thresh_round_to_1,
+        mu_log = np.log(self.niche_s_median)
+        F_min = norm.cdf((np.log(self.niche_s_min) - mu_log) / self.niche_s_logsd)
+        assert F_min < 1, "niche_s_min is so high relative to the median that no s can be drawn"
+        u = self._rng.uniform(F_min, 1, size=size)
+        s = np.exp(mu_log + self.niche_s_logsd * norm.ppf(u))
+        assert np.all(s >= self.niche_s_min * (1 - 1e-9)) and np.all(np.isfinite(s))
+        return s
+
+
+    def _to_spline_space(self, vals: np.ndarray) -> np.ndarray:
+        '''
+        map an (n, K) array of raw environmental values onto the K
+        spline-scaled axes (column k through f(Env) k; see `fEnv.transform`)
+        '''
+        vals = np.atleast_2d(np.asarray(vals, dtype=float))
+        assert vals.shape[1] == self._n_lyrs, f"expected {self._n_lyrs} columns; got {vals.shape}"
+        return np.stack([f.transform(vals[:, k]) for k, f in enumerate(self.fenvs)],
+                        axis=1)
+
+
+    def _pres_probs(self,
+                    site_env: np.ndarray,
+                    spp_ids: Optional[vectorlike] = None,
+                   ) -> np.ndarray:
+        '''
+        (n_sites, n_spp) presence probabilities for the given (n_sites, K) raw
+        environmental values, for all species (or those in `spp_ids`).
+
+        Both the sites and the species' niche centres are first mapped onto the
+        spline-scaled axes, so each species' distance from a site on layer k is
+        |f_k(x) - f_k(mu_k)|, in units of its intrinsic width s_k. Every
+        presence probability in the package goes through here.
+        '''
+        mus, widths, _ = self._niche_arrays()
+        if spp_ids is not None:
+            mus, widths = mus[spp_ids], widths[spp_ids]
+        return _pres_prob_matrix(self._to_spline_space(site_env),
+                                 self._to_spline_space(mus), widths,
+                                 use_multivar_normal=self._use_multivar_normal_niche,
+                                 prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
                                 )
-        return float(prob[0, 0])
 
 
     def _niche_arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         '''
-        gather all species' niche centres, niche widths (each (n_spp, K)), and
-        max Poisson lambdas (n_spp,), in species-ID order (rebuilt from
-        `self.spp` each time, so edits to species propagate)
+        gather all species' niche centres (raw units), intrinsic niche widths s
+        (spline-scaled units; each (n_spp, K)), and max Poisson lambdas (n_spp,),
+        in species-ID order (rebuilt from `self.spp` each time, so edits to
+        species propagate)
         '''
         ids = range(self.gamma)
         mus = np.array([[n[0] for n in self.spp[s].niche] for s in ids], dtype=float)
@@ -942,7 +1007,7 @@ class Sim:
             print(f"\n\n\tSIMULATING COMMUNITIES AT ALL {self.n_sites} CELLS...\n\n")
         # (n_sites, K) table of environmental values, row-major like self.sites
         site_env = np.stack([e.ravel() for e in self.env], axis=1)
-        mus, sigmas, lambdas = self._niche_arrays()
+        _, _, lambdas = self._niche_arrays()
         comms = []
         # NOTE: process sites in chunks, to cap memory use at roughly
         #       chunk_size x n_spp x K floats
@@ -950,10 +1015,7 @@ class Sim:
             if verbose:
                 print(f"\t{np.round(100 * start_i / self.n_sites, 1)}% complete...")
             # STEP 1: presence probabilities, (chunk, n_spp)
-            P = _pres_prob_matrix(site_env[start_i:start_i + chunk_size], mus, sigmas,
-                                  use_multivar_normal=self._use_multivar_normal_niche,
-                                  prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
-                                 )
+            P = self._pres_probs(site_env[start_i:start_i + chunk_size])
             # STEP 2: Bernoulli presences (uniform draw < P has probability P)
             Z = self._rng.random(P.shape) < P
             # STEP 3: Poisson abundances, clipped to >= 1, kept only where present
@@ -967,6 +1029,12 @@ class Sim:
                       f"mean N per site = {N.sum(axis=1).mean():.1f}")
         assert len(comms) == self.n_sites
         self.comms = comms
+        # NOTE: species absent from every cell are kept (gamma is the size of
+        #       the regional pool), but reported
+        if verbose:
+            present = set().union(*[c.keys() for c in comms])
+            print(f"\t{self.gamma - len(present)} of {self.gamma} species "
+                  "absent from every cell")
         # store and report runtime, as needed
         if timeit:
             stop = time.time()
@@ -1494,6 +1562,7 @@ class Sim:
     def run_GDM(self,
                 surveys: Optional[pd.DataFrame] = None,
                 gdm_data_type: str = 'abun',
+                gdm_knots: str = 'input',
                 site_survey_filepath: str = 'lovebirds_site_survey.csv',
                 env_rast_filepath: str = 'lovebirds_env_rast.tif',
                 delete_intermed_files: bool = False,
@@ -1534,6 +1603,14 @@ class Sim:
         gdm_data_type : str, default 'abun'
             Either ``'abun'`` (abundance data) or ``'pres'``
             (presence/absence data).
+        gdm_knots : {'input', 'default'}, default 'input'
+            How GDM's I-splines are specified. 'input' fits each layer on
+            exactly the knots (and spline order) of the Sim's input f(Env),
+            so GDM's spline family contains the true f(Env) and could in
+            principle recover it exactly. 'default' uses GDM's default of 3
+            basis functions with knots at quantiles of the site data (as an
+            analyst who doesn't know the true splines would). 'input' is
+            currently only implemented for the Python GDM.
         site_survey_filepath : str, default 'lovebirds_site_survey.csv'
             Path to write the site-by-species survey table to.
         env_rast_filepath : str, default 'lovebirds_env_rast.tif'
@@ -1627,6 +1704,14 @@ class Sim:
                               RuntimeWarning,
                              )
                 implementation = 'py'
+        assert gdm_knots in ('input', 'default'), (
+            f"gdm_knots must be 'input' or 'default'; got {gdm_knots!r}")
+        if implementation == 'r' and gdm_knots == 'input':
+            # NOTE: R gdm's I-spline family isn't yet matched to f(Env)'s
+            #       (TODO before submission), so fail rather than silently
+            #       fitting a different spline family
+            raise NotImplementedError("gdm_knots='input' is not yet implemented "
+                "for R's gdm; use implementation='py' or gdm_knots='default'")
         if implementation == 'r':
             # run R script
             if gdm_data_type == 'abun':
@@ -1667,6 +1752,17 @@ class Sim:
         if implementation == 'py':
             site_survey_df = pd.read_csv(site_survey_filepath)
             env_rast = rxr.open_rasterio(env_rast_filepath)
+            # NOTE: 'input' fits GDM on the true f(Env) knots, at degree
+            #       order - 1 (the same spline space as the f(Env) I-splines),
+            #       so recovery is limited by the data, not the spline basis
+            #       (DETH, 2026-12-15); 'default' mimics GDM's defaults
+            if gdm_knots == 'input':
+                knots = [f.knots for f in self.fenvs]
+                degree = self.fenvs[0].order - 1
+                assert all(f.order == self.fenvs[0].order for f in self.fenvs), (
+                    "all f(Env) must share one spline order to fit GDM on input knots")
+            else:
+                knots, degree = None, 3
             gdm_fits, pca_rast = pygdm.run_GDM(site_table=site_survey_df,
                                                env_raster=env_rast,
                                                abund=gdm_data_type=='abun',
@@ -1674,6 +1770,8 @@ class Sim:
                                                n_splines=3,
                                                curve_points=200,
                                                max_iter=100,
+                                               knots=knots,
+                                               degree=degree,
                                               )
         # min-max scale raster (comes in as 0-255 from R, or centered on 0 from
         # py implementation)
@@ -1891,17 +1989,10 @@ class Sim:
             provided; otherwise None (the panels are drawn directly onto
             the provided axes).
         '''
-        # get species' niche
-        niche = self.spp[sp].niche
-        mus = np.array([[n[0] for n in niche]])
-        sigmas = np.array([[n[1] for n in niche]])
         # calculate map of expected distribution (presence probability at all
         # cells, using the same function the communities were simulated from)
         site_env = np.stack([e.ravel() for e in self.env], axis=1)
-        expec = _pres_prob_matrix(site_env, mus, sigmas,
-                                  use_multivar_normal=self._use_multivar_normal_niche,
-                                  prob_pres_thresh_round_to_1=self._prob_pres_thresh_round_to_1,
-                                 )[:, 0].reshape(self._dims)
+        expec = self._pres_probs(site_env, spp_ids=[sp])[:, 0].reshape(self._dims)
         # calculate map of cells where the species is present (0/1)
         # (communities are stored row-major, like the rasters)
         obser = np.array([float(sp in comm) for comm in self.comms]).reshape(self._dims)
@@ -2006,9 +2097,10 @@ def run_demo(dims=(10,10),
     TIMEIT = True
     PLOT_IT = True
     SAVEPLOTS = True
-    USE_MULTIVAR_NORMAL_NICHE = False
-    MIN_NICHE_SIGMA = 0.01
-    MAX_NICHE_SIGMA = 1.5
+    USE_MULTIVAR_NORMAL_NICHE = True
+    NICHE_S_MEDIAN = 0.1
+    NICHE_S_LOGSD = 0.5
+    NICHE_S_MIN = 0.02
     PROB_PRES_THRESH_ROUND_TO_1 = None
     MAX_POISSON_LAMBDA_ACROSS_SPP = 1000
     GDM_DATA_TYPE = 'abun'
@@ -2047,6 +2139,12 @@ def run_demo(dims=(10,10),
         ENV = [nlmpy.blendArrays([e, n]) for e, n in zip(ENV, NOISE)]
     # rescale to a normal centered on 0
     ENV = [_rescale_arr(e, new_scale=fenv._x_minmax) for fenv, e in zip(FENV, ENV)]
+    # NOTE: splines must cover the full environmental space, current and
+    #       future, so layer 1 starts in the lower part of its spline's range,
+    #       leaving room for the (up to +0.8) environmental-change step below
+    ENV_CHANGE_MAX = 0.8
+    ENV[1] = _rescale_arr(ENV[1], new_scale=(FENV[1]._x_min,
+                                             FENV[1]._x_max - ENV_CHANGE_MAX))
     # species-specific lambdas (for ~Pois distributions determining abundance)
     MAX_POISSON_LAMBDAS = None
     # detection probability vector (or None, to have randomly assigned)
@@ -2055,8 +2153,9 @@ def run_demo(dims=(10,10),
     sim = Sim(env=ENV,
               fenvs=FENV,
               gamma=GAMMA,
-              min_niche_sigma=MIN_NICHE_SIGMA,
-              max_niche_sigma=MAX_NICHE_SIGMA,
+              niche_s_median=NICHE_S_MEDIAN,
+              niche_s_logsd=NICHE_S_LOGSD,
+              niche_s_min=NICHE_S_MIN,
               use_multivar_normal_niche=USE_MULTIVAR_NORMAL_NICHE,
               prob_pres_thresh_round_to_1=PROB_PRES_THRESH_ROUND_TO_1,
               max_poisson_lambda_across_spp=MAX_POISSON_LAMBDA_ACROSS_SPP,
@@ -2099,7 +2198,7 @@ def run_demo(dims=(10,10),
     if use_env_change:
         # update the environment to simulate environmental change, then rerun the
         # same set of GDM results
-        increase = nlmpy.mpd(nRow=DIMS[0], nCol=DIMS[1], h=1)*0.8
+        increase = nlmpy.mpd(nRow=DIMS[0], nCol=DIMS[1], h=1)*ENV_CHANGE_MAX
         ENV[1] = ENV[1] + increase
         sim.update_env(ENV)
         sim.run_GDM(surveys=None,

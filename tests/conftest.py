@@ -47,7 +47,6 @@ def make_env(nrow=7, ncol=5, n_layers=3, seed=SEED):
 def make_sim(seed=SEED, gamma=25, **kwargs):
     """build a small Sim with sensible test defaults (overridable via kwargs)"""
     args = dict(env=make_env(), fenvs=make_fenvs(), gamma=gamma,
-                min_niche_sigma=0.05, max_niche_sigma=1.0,
                 max_poisson_lambda_across_spp=40, seed=seed, timeit=False)
     args.update(kwargs)
     return Sim(**args)
