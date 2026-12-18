@@ -661,10 +661,11 @@ class Sim:
     max_poisson_lambdas : vectorlike or None, default None
         Per-species ceiling values for the abundance-determining Poisson
         distribution (see `Species.max_poisson_lambda`). If None, drawn
-        randomly (uniform) between 1 and `max_poisson_lambda_across_spp`
-        for each species.
+        from a lognormal distribution (mu = 0, sigma = 2) and rescaled so
+        that the largest equals `max_poisson_lambda_across_spp`.
     max_poisson_lambda_across_spp : int, default 1000
-        Upper bound used when randomly drawing `max_poisson_lambdas`.
+        Maximum value of the randomly drawn `max_poisson_lambdas` (assigned
+        to the most abundant species).
     detect_probs : vectorlike, True, or None, default None
         Per-species detection probabilities (only used when sampling with
         `by_detect_prob=True`). If None, all species share a detection
@@ -1060,12 +1061,19 @@ class Sim:
         # results (will be multiplied by probability of presence at a location, so
         # this is the maximum value that a Poisson draw will take in a location
         # where probability of presence goes to 1.0)
-        # NOTE: uniform on [1, max_poisson_lambda_across_spp] by default
+        # NOTE: (DETH, 2026-10-21; reinstated 2026-12-19) lognormal by
+        #       default, to match the well-documented right-skewed shape of
+        #       species abundance distributions (few common, many rare
+        #       species); draws are rescaled so that the most abundant species
+        #       gets exactly max_poisson_lambda_across_spp, so the lognormal's
+        #       mu (0) cancels out and only its sigma (2) sets the spread
+        #       (log-scale SD; larger sigma = more extreme dominance/rarity)
         if max_poisson_lambdas is None:
-            max_poisson_lambdas = self._rng.uniform(1,
-                                                    self.max_poisson_lambda_across_spp,
-                                                    self.gamma,
-                                                   )
+            max_poisson_lambdas = self._rng.lognormal(0, 2, self.gamma)
+            max_poisson_lambdas = (max_poisson_lambdas /
+                                   max_poisson_lambdas.max() *
+                                   self.max_poisson_lambda_across_spp)
+            assert np.all(max_poisson_lambdas > 0), "non-positive lambdas"
         else:
             max_poisson_lambdas = np.asarray(max_poisson_lambdas, dtype=float)
             assert max_poisson_lambdas.shape == (self.gamma,)

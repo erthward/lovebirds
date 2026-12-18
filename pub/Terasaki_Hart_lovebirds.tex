@@ -143,7 +143,12 @@ where the sum runs over all study-area cells $(x', y')$. By default, the weights
 \end{equation}
 where $\mathbf{I}_K$ is the $K \times K$ identity matrix, and the displacement is truncated (by rejection sampling) so that the species keeps a presence probability of at least $P_{\min}$ (default 0.05) at its anchor cell (see Eqs.~\ref{eq:dist}--\ref{eq:prob}). Every species thus has a probability of at least $P_{\min}$ of occurring somewhere on the landscape. Some niches sit partly outside the landscape's realized environments, so species can be rare either because their niches are narrow or because they only reach the landscape's environmental edges. This displacement avoids confining niche centres to the realized environments, which would build an edge effect into every simulation (lower $\alpha$ toward the ends of each environmental axis). Setting $P_{\min} = 1$ centres every niche exactly on its anchor's environment.
 
-Each species' maximum expected abundance is drawn uniformly between 1 and $\lambda_{\max}$ (default 1000), $\lambda_i \sim \mathcal{U}(1, \lambda_{\max})$, unless supplied by the user. All species share a detection probability of 1 by default, so that detection cannot act as a hidden nuisance variable in analyses that don't study it. Otherwise, detection probabilities are supplied by the user or drawn uniformly between 0 and 1.
+Each species' maximum expected abundance, $\lambda_i$, is drawn from a lognormal distribution, unless supplied by the user, and then rescaled so that the most abundant species has $\lambda_i = \lambda_{\max}$ (default 1000) (Eq.~\ref{eq:lambda}):
+\begin{equation}
+L_i \sim \mathrm{LogNormal}\big(0,\ 2^2\big), \qquad \lambda_i = \lambda_{\max}\,\frac{L_i}{\max_{i'} L_{i'}}.
+\label{eq:lambda}
+\end{equation}
+\hl{This yields a right-skewed distribution of abundances across species, with a few common species and many rare ones, matching the theoretical expectation for the species abundance distribution (SAD)} \citep{vannes}. All species share a detection probability of 1 by default, so that detection cannot act as a hidden nuisance variable in analyses that don't study it. Otherwise, detection probabilities are supplied by the user or drawn uniformly between 0 and 1.
 
 \textit{Communities.} For each species at each cell, the probability of presence is a Gaussian function of the cell's distance from the species' niche centre, measured in units of ecological turnover and standardized by the species' niche widths (Eqs.~\ref{eq:dist}--\ref{eq:prob}):
 \begin{align}
