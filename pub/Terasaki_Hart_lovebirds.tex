@@ -1,0 +1,334 @@
+% lovebirds manuscript (target: Methods in Ecology and Evolution)
+% Converted from lovebirds_sim_draft.docx (Google Docs export) on 2026-12-14.
+% Conventions:
+%   \hl{... [DETH: ...]}    = Drew's original Word/Google Docs comment, anchored on the highlighted text
+%   \hl{[CLAUDE: ...]}     = Claude flag: draft text and package code disagree; needs Drew's decision
+%   \hl{[CITE ...]}        = reference not yet in Terasaki_Hart_lovebirds.bib
+% Build: tex1/texw/texnf Terasaki_Hart_lovebirds.tex (latexmk -lualatex)
+
+\documentclass[12pt]{article}
+
+%%%%%%%%%%
+% PREAMBLE
+%%%%%%%%%%
+\usepackage[margin=1in]{geometry}
+\usepackage{fontspec}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{luacolor}
+\usepackage[soul]{lua-ul}  % provides \hl (yellow) under LuaLaTeX
+\usepackage{setspace}
+\usepackage{lineno}  % every line numbered (was [modulo] = every 5th; DETH, 2026-12-18)
+\usepackage{newunicodechar}
+\newunicodechar{≥}{\ensuremath{\geq}}
+\newunicodechar{≤}{\ensuremath{\leq}}
+\usepackage[round]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\LuaULSetHighLightColor{yellow}
+\graphicspath{{figs/}}
+
+% auto-results: anal/*.py write results/<name>.tex as \resdef{<name>:<key>}{<value>};
+% \res{<name>:<key>} prints the value, or a red ?? if it is missing
+\newcommand{\resdef}[2]{\expandafter\def\csname res:#1\endcsname{#2}}
+\newcommand{\res}[1]{\ifcsname res:#1\endcsname\csname res:#1\endcsname\else\textcolor{red}{??}\fi}
+\InputIfFileExists{results/a1.tex}{}{}
+\InputIfFileExists{results/a2.tex}{}{}
+\InputIfFileExists{results/a2_p1.tex}{}{}
+\InputIfFileExists{results/a3.tex}{}{}
+
+% MEE asks for double spacing and continuous line numbers at submission
+\doublespacing
+\linenumbers
+
+% unnumbered-section helpers, matching the draft's bold/italic heading hierarchy
+\newcommand{\msection}[1]{\section*{#1}}
+\newcommand{\msubsection}[1]{\subsection*{\textit{#1}}}
+
+\begin{document}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%
+% TITLE, AUTHORS, AFFILS
+%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{flushleft}
+{\Large\textbf{\textit{lovebirds}: Virtual ecologist simulations across space and time to improve methods for using big biodiversity data}}
+
+\vspace{1em}
+Drew E.\ Terasaki Hart\textsuperscript{1},
+Andrew Hoskins\textsuperscript{2},
+Christopher Ware\textsuperscript{3},
+Simon Ferrier\textsuperscript{4}
+
+\vspace{1em}
+\textsuperscript{1} CSIRO Environment, Brisbane, QLD, Australia\\
+\textsuperscript{2} \hl{NAILSMA [DETH: Andrew: provide]}\\
+\textsuperscript{3} \hl{CSIRO Environment, Hobart, TAS, Australia [DETH: Chris: correct?]}\\
+\textsuperscript{4} \hl{CSIRO Environment, Canberra, ACT, Australia [DETH: Simon: correct?]}
+\end{flushleft}
+
+%%%%%%%%%%
+% ABSTRACT
+%%%%%%%%%%
+\msection{Abstract}
+
+\hl{[DETH: TODO: ¶ - add function for drawing sample points, with options for env strat, spatial random/not, and geographic bias from vector layer?]}
+
+%%%%%%%%%%%%%%
+% INTRODUCTION
+%%%%%%%%%%%%%%
+\msection{Introduction}
+
+Biodiversity modelling has traditionally relied on community census data gathered at multiple sites. These data are high in quality, but necessarily low in quantity. In recent decades, however, the quantity of presence-only and other opportunistic records has exploded, fuelled by the digitization of natural history collections and field notes \hl{[CITE]}, by the release and growing popularity of community science platforms such as iNaturalist and eBird \citep{johnston,wolf}, and by the availability of data aggregators such as the Global Biodiversity Information Facility (GBIF) and the Atlas of Living Australia (ALA).
+
+These new data are fuelling innovation of methods to leverage the strengths of both traditional and modern data types while buttressing their weaknesses. The successful development of such methods stands to improve the accuracy, nuance, and both spatial and temporal coverage and resolution of biodiversity research. Examples include integrated species distribution models that pool survey and presence-only data \citep{fithian,miller,zipkin,isaac}, often within a point-process framework \citep{renner}, and GDM-derived approaches that model compositional turnover from presence-only records, such as BILBI \citep{ferrier,hoskins}. More broadly, community-level methods such as joint species distribution models \citep{warton} and quantitative bioregionalization \citep{hill,woolley} increasingly draw on these heterogeneous data. \hl{[DETH: brainstorm these examples with colleagues at today's meeting]}
+
+The successful development of new methods requires robust validation, which is especially difficult for complex methods that combine multiple distinct data types, each with its own observation process, sampling effort, and spatial and taxonomic biases. Simulation is a critical tool for this, particularly given its ability to generate multiple distinct data types from the same underlying `ground truth' scenario. Existing simulation software enables some aspects of this workflow: virtualspecies \citep{leroy} and NicheA \citep{qiao} simulate the distributions of individual virtual species, and \hl{RevoSIM [CITE Garwood et al. 2019] \ldots{} [DETH: read up on what each of these tools does, and check that no similar tools are missing]}. Many studies also build bespoke, single-use simulations, which hinders reproducibility, extensibility, and comparison across studies. To our knowledge, however, no single framework currently exists for using the same set of simulated communities to generate the full range of commonly used biodiversity datasets --- from abundance--absence data (e.g., traditional ecological field censuses), to abundance-only data (e.g., incomplete eBird checklists with counts), presence--absence data (e.g., field surveys and occupancy studies recording detections and non-detections), and presence-only data (e.g., most GBIF occurrence records).
+
+We present \textit{lovebirds}, a minimalist Python package for simulating species assemblages, and the observations made of them, across environmental gradients, and optionally under non-stationary environmental change. \textit{lovebirds} works in two steps. First, it uses monotonic, potentially nonlinear functions (inspired by GDM's I-splines; \citealp{ferrier}) to simulate spatial turnover in community composition driven by spatial turnover in environmental variables. Then, it uses a `virtual ecologist' approach \citep{zurell} to simulate any of a number of observation processes on that single set of communities, generating datasets comparable to all the major types of modern biodiversity data, optionally with partial survey effort, imperfect detection, and geographically biased sampling\hl{, and potentially reporting bias [DETH: add?]}. \textit{lovebirds} is an object-oriented, extensible Python package, and its independent simulations parallelize trivially. Below, we describe the model and its validation, then demonstrate its use in a pair of examples demonstrating its core functionalities.
+
+%%%%%%%%%%%%%%%%%%%%%%%
+% MATERIALS AND METHODS
+%%%%%%%%%%%%%%%%%%%%%%%
+\msection{Materials and Methods}
+
+\msubsection{Model design: Overview}
+
+\textit{lovebirds} simulates biodiversity data in three steps. First, it simulates a set of species, each described by its environmental niche and some other associated characteristics. Then it uses those species to simulate ecological communities at every grid cell of a landscape defined by a stack of mapped environmental variables. Next, a virtual ecologist observes those communities under any number of parameterized observation processes. Figure~1 summarizes the workflow.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=6.5in]{fig1_workflow}
+  \caption*{\textbf{Figure 1}: REWRITE CAPTION. The \textit{lovebirds} workflow, left to right; all images are schematic. \textbf{Parameterization}: environmental raster layers $e_k(x, y)$ (maps), turnover functions $f_k$ (curves), and the species and observation parameters (bold symbols, each defined in plain words). \textbf{Community simulation}: species-level draws (niche width $\sigma_{ik}$, then niche center $\mu_{ik}$; curves: two example species' presence probability along each raw environmental axis, sp$_1$ solid, sp$_2$ dotted), then cell-level steps (standardized distance $D$, presence probability $P$, presence/absence $Z$, abundance $N$; contours: the same two species' $P$ in environmental space, with each species' $P$ at one example site, $\star$); optional environmental change. \textbf{Observation simulation}: survey sites drawn at random or with geographic bias (bias raster $v(x, y)$, gray); sampling at each survey (census, structured survey with effort $\varepsilon$, presence-only); the two data output formats (site-by-species, species-list). \textbf{Analysis}: example uses of the outputs: the built-in GDM (input turnover functions solid, fitted dotted and offset slightly for visibility; PCA color composite of the fitted turnover), SDMs, bioregionalization.}
+\end{figure}
+
+\hl{[DETH: limitations paragraph kept from the older draft; move to Discussion?]} Importantly, this means that species distributions in our framework are not affected by biotic, biogeographic, or movement constraints. While this means that our model cannot simulate patterns that are comparable to real-world patterns that are strongly influenced by these factors, it does nonetheless simulate datasets that are useful for the development of methods that can then be applied to real-world data under the common assumptions of limited geographic and biotic constraints.
+
+\msubsection{Model design: Data structures}
+
+The landscape is a stack of $K$ environmental rasters, $e_k(x, y)$, provided by the user, where $(x, y)$ indexes the landscape's grid cells. A cell with no data (NaN) in any layer falls outside the study area and is excluded from every later step. Each layer is paired with a user-defined turnover function, $f_k$ --- a monotonic, potentially nonlinear function of its environmental variable. These turnover functions represent the change in community composition as a function of change along the environmental variable's axis, such that where the function is steep, small environmental differences produce large compositional turnover. As in GDM \citep{ferrier}, each turnover function is a weighted sum of $n$ I-spline basis functions (Eq.~\ref{eq:turnover}):
+\begin{equation}
+f_k(e) = \frac{1}{n}\sum_{m=1}^{n}\beta_{km} I_m(e), \quad \beta_{km} \geq 0,
+\label{eq:turnover}
+\end{equation}
+where $I_m$ is the $m$th I-spline basis function (order 3, on user-chosen knots), each rising monotonically from 0 to 1, and $\beta_{km}$ is its weight, non-negative so that $f_k$ is monotonic non-decreasing. Users can supply the knots and weights directly, or convert a curve traced from a fitted GDM into the closest such function (by non-negative least squares; the match is exact if the GDM used the same knots and spline order). Passing each layer through its turnover function re-expresses the landscape in units of ecological turnover (Eq.~\ref{eq:u}):
+\begin{equation}
+u_k(x, y) = f_k\big(e_k(x, y)\big),
+\label{eq:u}
+\end{equation}
+and every niche quantity below is defined on these axes. Because the turnover functions set the full environmental space a simulation can use, each layer's values, including any after environmental change, must fall within its function's knot range.
+
+The total number of species in the regional pool is set by a global parameter, $\gamma$ (the region's gamma diversity). Each species, $i = 1, \dots, \gamma$, is represented by its own data structure, which records its niche centre, $\mu_{ik}$, and niche width, $\sigma_{ik}$, on each layer $k$ (both in units of ecological turnover), along with its maximum expected abundance, $\lambda_i$, and its detection\hl{ and reporting [DETH: include reporting?]} probabilities, $d_i$.
+
+Finally, each community, which adheres to a single landscape grid cell, is represented by its own data structure. This data structure records the identity and true abundance of every species found in the community. This data structure serves as the basis for the simulation of observation processes on those communities, and it is only changed in the event of any change to the landscape's environmental layers, thereby allowing the same scenario to simulate the responses of ecological communities to land use, climate change, or other non-stationary processes. \hl{[DETH: short parameter table (symbol, meaning, default): main text or supplement?]}
+
+\msubsection{Model design: Simulation}
+
+\textit{Species.} To let species differ in their sensitivity to particular environmental conditions, species' niche widths, in standardized units of ecological turnover, are drawn per layer from a single simulation-wide lognormal distribution with median $\tilde{\sigma}$ (default 0.1) and log standard deviation $\tau$ (default 0.5), truncated below at $\sigma_{\min}$ (default 0.02), so that no species is too specialized to occur anywhere (Eq.~\ref{eq:width}):
+\begin{equation}
+\sigma_{ik} \sim \mathrm{LogNormal}\big(\ln\tilde{\sigma},\ \tau^2\big), \quad \sigma_{ik} \geq \sigma_{\min}.
+\label{eq:width}
+\end{equation}
+Widths are drawn from the truncated distribution itself (by inverse-CDF sampling), rather than clipped, which would pile species up at the floor. Because widths are measured in units of ecological turnover, a species' effective niche width in a layer's native units is roughly $\sigma_{ik}$ divided by the turnover function's slope at its niche centre. Species centred where turnover is steep therefore have narrow niches in native units, and those centred where it is flat have broad ones, paralleling the empirical link between thermal-tolerance breadth and compositional turnover reported by \citet{bush}.
+
+To place niche centres where the landscape's environments are, each species is first assigned an anchor cell, $a_i$, drawn with probability proportional to a user-supplied raster of niche-centre weights, $w(x, y)$ (Eq.~\ref{eq:anchor}):
+\begin{equation}
+\Pr\big(a_i = (x, y)\big) = \frac{w(x, y)}{\sum_{(x', y')} w(x', y')},
+\label{eq:anchor}
+\end{equation}
+where the sum runs over all study-area cells $(x', y')$. By default, the weights are uniform, so that niche centres follow the landscape area of each environment. The species' niche centre is then the anchor's environment in units of ecological turnover, displaced by a draw, $\mathbf{z}_i$, from a $K$-dimensional standard normal distribution, scaled by the species' own niche widths (Eq.~\ref{eq:centre}):
+\begin{equation}
+\mathbf{z}_i \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_K) \;\Big|\; \sum_{k=1}^{K} z_{ik}^2 \leq -2\ln P_{\min}, \qquad \mu_{ik} = u_k(a_i) + \sigma_{ik} z_{ik},
+\label{eq:centre}
+\end{equation}
+where $\mathbf{I}_K$ is the $K \times K$ identity matrix, and the displacement is truncated (by rejection sampling) so that the species keeps a presence probability of at least $P_{\min}$ (default 0.05) at its anchor cell (see Eqs.~\ref{eq:dist}--\ref{eq:prob}). Every species thus has a probability of at least $P_{\min}$ of occurring somewhere on the landscape. Some niches sit partly outside the landscape's realized environments, so species can be rare either because their niches are narrow or because they only reach the landscape's environmental edges. This displacement avoids confining niche centres to the realized environments, which would build an edge effect into every simulation (lower $\alpha$ toward the ends of each environmental axis). Setting $P_{\min} = 1$ centres every niche exactly on its anchor's environment.
+
+Each species' maximum expected abundance is drawn uniformly between 1 and $\lambda_{\max}$ (default 1000), $\lambda_i \sim \mathcal{U}(1, \lambda_{\max})$, unless supplied by the user. All species share a detection probability of 1 by default, so that detection cannot act as a hidden nuisance variable in analyses that don't study it. Otherwise, detection probabilities are supplied by the user or drawn uniformly between 0 and 1.
+
+\textit{Communities.} For each species at each cell, the probability of presence is a Gaussian function of the cell's distance from the species' niche centre, measured in units of ecological turnover and standardized by the species' niche widths (Eqs.~\ref{eq:dist}--\ref{eq:prob}):
+\begin{align}
+D_i(x, y)^2 &= \sum_{k=1}^{K}\left(\frac{u_k(x, y) - \mu_{ik}}{\sigma_{ik}}\right)^2, \label{eq:dist}\\
+P_i(x, y) &= \exp\!\big(-D_i(x, y)^2/2\big), \label{eq:prob}
+\end{align}
+where $D_i(x, y)$ is the standardized distance of cell $(x, y)$ from species $i$'s niche centre, and $P_i(x, y)$ is the species' probability of presence there. This is a multivariate Gaussian hill with a peak of 1 at the niche centre, and with independent responses to each layer.
+
+Presence is then drawn as a Bernoulli trial. A present species' abundance is drawn from a Poisson distribution whose mean is its probability of presence times its maximum expected abundance, with a minimum of one individual, so that every drawn presence is a real presence (Eq.~\ref{eq:abund}):
+\begin{equation}
+Z_i(x, y) \sim \mathrm{Bernoulli}\big(P_i(x, y)\big), \qquad N_i(x, y) = Z_i(x, y)\cdot\max\big(1,\ \mathrm{Poisson}(P_i(x, y)\,\lambda_i)\big),
+\label{eq:abund}
+\end{equation}
+where $Z_i(x, y)$ is species $i$'s presence (1) or absence (0) at cell $(x, y)$, and $N_i(x, y)$ is its abundance there. Communities carry no spatial autocorrelation beyond that of the environment itself. Richness, range sizes, and turnover along each layer are therefore emergent properties of the simulation, not parameters. Expected richness at a cell is the sum of its species' presence probabilities, $E[\alpha(x, y)] = \sum_i P_i(x, y)$.
+
+The spatial pattern of $\alpha$ diversity is an emergent property of a simulation, shaped jointly by the turnover functions, the distribution of niche widths, and the niche-centre weights. With uniform weights, niche centres concentrate wherever environments are common on the landscape, so $\alpha$ is highest in cells with the landscape's most common environments. Custom weights provide the user the most direct means of controlling the spatial pattern of $\alpha$. \hl{[DETH: once built, add one sentence on the user-facing helper that converts an expected-alpha raster into a niche-centre weights raster]} This can be useful for simulations parameterized with empirical data, as we demonstrate below.
+
+\textit{Observations.} Observations can be made at any number of survey sites. By default, one survey is placed at the centre of every study-area cell. Alternatively, users can supply survey coordinates in continuous space, or draw them with spatially varying probabilities, which is facilitated by a helper function. That helper chooses a cell for each survey, $j$, in proportion to a user-supplied raster of relative sampling weights, $v(x, y)$ (Eq.~\ref{eq:sites}), then places the survey, at $(x_j, y_j)$, uniformly at random within that cell:
+\begin{equation}
+\Pr\big(\text{survey } j \text{ falls in cell } (x, y)\big) = \frac{v(x, y)}{\sum_{(x', y')} v(x', y')},
+\label{eq:sites}
+\end{equation}
+where the sum again runs over all study-area cells. The sampling-weight raster lets a user impose an arbitrary pattern of geographic sampling bias, such as rasterized road density or human population density. Multiple surveys may fall in the same cell, unless the user chooses to restrict cells to a single survey maximum.
+
+At each survey site, the virtual ecologist observes the community in one of two ways. In a structured survey with effort $\varepsilon_j \in [0, 1]$ (one value for all surveys, or one per survey), each species' count is a binomial draw from its true abundance, with an observation probability equal to the effort times the species' detection probability (Eq.~\ref{eq:binom}):
+\begin{equation}
+C_{ij} \sim \mathrm{Binomial}\big(N_i(x_j, y_j),\ \varepsilon_j d_i\big),
+\label{eq:binom}
+\end{equation}
+where $C_{ij}$ is the observed count of species $i$ in survey $j$, and $N_i(x_j, y_j)$ is the species' true abundance in the cell containing that survey. Abundant species are thus always more likely to be observed, and an effort of 1 without detection weighting returns a complete census. This binomial thinning is the observation model underlying N-mixture and occupancy models \citep{goldstein}\hl{ [DETH: read up and confirm this is true]}. In an opportunistic observation, a single record is made, choosing species in proportion to the product of their abundances and detection probabilities (Eq.~\ref{eq:po}):
+\begin{equation}
+\Pr(\text{record} = i) = \frac{N_i(x_j, y_j)\, d_i}{\sum_{i'=1}^{\gamma} N_{i'}(x_j, y_j)\, d_{i'}},
+\label{eq:po}
+\end{equation}
+where the sum runs over all species, $i'$, in the regional pool. This is equivalent to one draw from a thinned point process of sightings \citep{renner,fithian}.
+
+All of those simulated observations are gathered into data outputs according to arguments provided to the sampling function. Users choose whether to keep counts or presences, and whether to report absences, yielding any of four data types (abundance--absence, abundance-only, presence--absence, or presence-only). Together, those arguments determine which of two output formats is produced. Data with absences are stored in site-by-species format (the `site-by-species matrix' of the \textit{gdm} R package\hl{ [CITE gdm R package]}), with sites in rows, species in columns, and values of 0 or 1 (presence data) or 0 or $n \geq 1$ (abundance data); this format is most appropriate for structured surveys, in which a whole site was surveyed. Data without absences are stored in species-list format (equivalent to \textit{gdm}'s `x, y, species list'), with one row per species record, giving its site, coordinates, species, and count (if counts are kept); this format is most appropriate for opportunistic data, which record only a single observation of a single species per point. A perfect census, the complete true communities, is always available for comparison. As in real data, zeros mix true absences with present but unobserved species.
+
+\textit{Environmental change.} \textit{lovebirds} lets users replace the environmental layers with new raster values at any time, to simulate the responses of communities to land use, climate change, or other non-stationary processes. Species' niches ($\mu_{ik}$, $\sigma_{ik}$, $\lambda_i$, $d_i$) stay fixed. The landscape in units of ecological turnover (Eq.~\ref{eq:u}) and the communities (Eqs.~\ref{eq:dist}--\ref{eq:abund}) are recomputed, so that composition shifts in response to the shifting environment. New values must fall within each turnover function's knot range, and the study area cannot change.
+
+\msubsection{Model design: Analysis and visualization}
+
+Because \textit{lovebirds} takes its inspiration for the model linking environmental and ecological turnover from GDM, we also provide a built-in function for running GDM on simulated outputs. By default, this uses a Python port of GDM; R's \textit{gdm} package\hl{ [CITE gdm R package]} can be used instead, if installed. \hl{We validated the Python port against R's \textit{gdm} [DETH: run this validation].} GDM can be fitted on exactly the knots and spline order of the input turnover functions (Python port only), so that its spline family contains the true functions and could, in principle, recover them exactly. Alternatively, it can use GDM's default of three basis functions with knots at quantiles of the site data, as an analyst who doesn't know the true functions might do. Survey sites with no recorded species are dropped before fitting, to avoid spurious maximal dissimilarities. Built-in plotting functionality shows the environmental layers, the input and fitted turnover functions, maps of richness, and an RGB map of the first three principal components of the GDM-transformed environment.
+
+\msubsection{Validation}
+
+To validate \textit{lovebirds}, we tested it in two ways. First, a suite of 69 automated unit tests checks the package's components against known answers (e.g., presence probabilities against the multivariate normal density and against histograms of random normal draws; total observed counts against survey effort; the undersampling of species with low detection probabilities; greater compositional turnover per unit of environmental change where turnover functions are steep; and the exact conversion of GDM-fitted curves into turnover functions).
+
+Second, we simulated a synthetic scenario and asked three questions of a perfect census of its communities: (1) does GDM, fitted to the census, recover the input turnover functions, both their shapes and their relative importance; (2) do the communities show a realistic species--area relationship; and (3) does observed richness match its expectation from the species' presence probabilities? The landscape was a 100 $\times$ 100 grid with three environmental layers, each blending a smooth large-scale gradient (north--south, east--west, or a bullseye around the centre) equally with spatially autocorrelated noise (midpoint displacement, $h = 0.5$; \citealp{etherington}). This creates realistic-looking layers with reduced collinearity. We paired the layers with three contrasting but GDM-realistic turnover functions: a sigmoid, slow at first and then saturating; a gently concave function; and a nearly flat function of about one-tenth the height of the other two, testing the simulator's ability to reflect variables of varying importance. The concave layer occupied only 0--0.9 of its function's range, leaving room for environmental change (see \textit{Demonstration: Environmental change}). We used $\gamma = \res{a1:gamma}$ species, uniform niche-centre weights, the package defaults for niche widths ($\tilde{\sigma} = 0.1$, $\tau = 0.5$, $\sigma_{\min} = 0.02$) and $P_{\min}$ (0.05), and \hl{$\lambda_{\max} = 10$ [DETH: on rerun, reset this to match the package default]}. Except where noted, these settings are shared by the subsequent simulations we present below.
+
+We ran \res{a1:nreps} replicates, holding the landscape fixed and redrawing species and communities in each, so that the spread among replicates reflects the simulator's stochasticity rather than landscape differences. In each replicate, we validated the following emergent results:
+\begin{itemize}
+  \item \textit{Species turnover.} We fitted a GDM to abundance data (Bray--Curtis dissimilarity) from a perfect census at \res{a1:nsites} cells, drawn at random without replacement, using the input functions' knots, and compared each fitted function with its input as a share of the summed height of all three functions over each layer's occupied range, and by root-mean-square error (RMSE).
+  \item \textit{Species--area relationship.} We counted species in nested squares of increasing size, up to the whole landscape, and fitted a power law, $S = cA^z$.
+  \item \textit{Richness.} We compared each cell's observed richness with its expectation (Pearson's $r$).
+\end{itemize}
+
+\msubsection{Demonstration: Environmental change}
+
+To demonstrate simulation under environmental change, we took the validation scenario (one replicate) and raised every cell's value on the concave layer by 0.1, from 0--0.9 to 0.1--1. This pushed the environment into environmental space that was defined by its originally input turnover function, but that was not previously present on the landscape. Species' niches were held fixed, and communities were redrawn. We compared $\alpha$ richness before and after the change, and each species' expected range size (summed presence probabilities) as a $\log_2$ ratio of after to before, for species with at least one expected cell before the change, so that near-vanishing ranges could not produce meaningless ratios. We also compared expected with observed range-size changes, and GDMs fitted to perfect censuses at the same \res{a1:nsites} cells before and after the change. To check whether the results depend on species whose niches extend beyond the landscape's environments, we repeated the analysis using $P_{\min} = 1$. \hl{This generates a `closed species pool', in that every species' niche is centred on the multivariate environment of a cell somewhere on the original landscape, so that every species has a presence probability of 1 in that cell, and is therefore guaranteed to be present. [DETH: revisit the term `closed species pool']}
+
+\msubsection{Demonstration: Empirical parameterization and sampling schemes}
+
+To demonstrate \textit{lovebirds} on an empirically parameterized scenario, we simulated the vascular-plant communities of a region within northern Queensland, Australia, including a stretch of the lowland and montane Wet Tropics and a more extensive area of tropical savanna. We used vascular-plant plot data from HAVPlot\hl{ [CITE HAVPlot]} and three climate layers (1976--2005 climatology; \citealp{harwood}): annual mean maximum temperature (TXM), annual precipitation (PTA), and annual mean minimum temperature (TNM). We coarsened the layers from 0.0025° ($\sim$250 m) to 0.05° ($\sim$5.5 km), treating a coarse cell as land if at least half of its sub-cells were land. We then parameterized the simulation from the data in four steps:
+\begin{enumerate}
+  \item \textit{Turnover functions.} We fitted a GDM to presence--absence data (Sørensen dissimilarity) from the \res{a3:nsites} plots, with knots at each layer's landscape minimum, plot median, and landscape maximum, and converted the fitted curves into turnover functions (Eq.~\ref{eq:turnover}).
+  \item \textit{Species pool.} We set $\gamma$ to the number of species recorded in the plots (\res{a3:gamma}).
+  \item \textit{Niche widths.} We estimated each species' niche width on each layer as the standard deviation of its presence plots along that layer's turnover function, for species with at least 30 presence plots, then set $\tilde{\sigma}$ and $\tau$ to the median and log standard deviation of those widths, pooled across layers.
+  \item \textit{Niche-centre weights.} We first flattened the uniform-weight $\alpha$ pattern (weights inversely proportional to expected $\alpha$ under uniform weights), then tilted the weights toward wetter cells by multiplying by PTA, which we treated as an approximate representation of the region's $\alpha$-diversity pattern. \hl{[DETH: reference the alpha weights preparation function used here, once it is in the package and mentioned above]}
+\end{enumerate}
+
+We ran \res{a3:nsims} simulations, and fitted \res{a3:nfits} GDMs (presence--absence data) to perfect censuses of each, at different random sets of \res{a3:nsites} cells (matching the number of real plots), to separate variation between simulations (community draws) from variation between sets of sites. We then observed one simulation in four ways: structured surveys at \res{a3:nsites} random sites (one per cell), with 50\% effort; the same, with 5\% effort; presence-only records at random points; and presence-only records at the locations of \res{a3:npo} real Atlas of Living Australia (ALA) vascular-plant records\hl{ [CITE ALA]}, with the random presence-only scheme drawing the same number of records. We fitted a GDM to each scheme's data: abundance data for the structured surveys, and presence--absence data for the presence-only schemes, with one row per cell holding at least one record, and species not recorded in a sampled cell treated as absent there, as in common practice with presence-only data. Both presence-only GDMs were fitted on the same number of cells, so that the two schemes differ only in where their records fall. We compared each scheme's fitted functions with the inputs, as in the validation.
+
+%%%%%%%%%
+% RESULTS
+%%%%%%%%%
+\msection{Results}
+
+\msubsection{Validation}
+
+\begin{itemize}
+  \item Setup: $\gamma = \res{a1:gamma}$ species on three layers (sigmoid, concave, and near-flat turnover functions); GDMs fitted to a perfect census at \res{a1:nsites} random cells; \res{a1:nreps} replicates.
+  \item GDM recovers the input turnover: fitted vs input shares \res{a1:sharefitsigmoid} vs \res{a1:shareinsigmoid} (sigmoid), \res{a1:sharefitconcave} vs \res{a1:shareinconcave} (concave), \res{a1:sharefitnearflat} vs \res{a1:shareinnearflat} (near-flat); RMSE \res{a1:rmsesigmoid}, \res{a1:rmseconcave}, \res{a1:rmsenearflat}. The near-flat layer is correctly reported as unimportant (slightly underestimated).
+  \item $\alpha$ richness: observed vs expected Pearson $r = \res{a1:alphar}$; mean $\alpha = \res{a1:alphamean}$.
+  \item Species--area relationship: $z = \res{a1:sarz}$ ($R^2 = \res{a1:sarrsq}$), plausible against commonly reported values \hl{[CITE]}.
+  \item Runtime: \res{a1:runtime} \hl{[DETH: units? per replicate?]}.
+\end{itemize}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=6.5in]{fig_a1_validation.pdf}
+  \caption*{\textbf{Figure 2}: REWRITE CAPTION. Validation on a synthetic landscape ($\gamma = \res{a1:gamma}$ species). (a) The three environmental layers $e_1$--$e_3$, whose input turnover functions are sigmoid, concave, and near-flat. (b) Simulated $\alpha$ richness (species per cell), one replicate. (c) One panel per layer: input turnover function (solid, layer color) vs the turnover functions recovered by GDMs fitted to a perfect census at \res{a1:nsites} random cells (dotted gray, one line per replicate, \res{a1:nreps} replicates), each as its share of the summed height of all three functions; RMSE in each panel; light gray boxes mark stretches of a function the landscape doesn't occupy. (d) GDM-transformed environment, top three PCs as an RGB color composite. (e) Species--area relationship from nested census windows (circles; line: power-law fit, $z = \res{a1:sarz}$). (f) Observed vs expected $\alpha$ per cell (expected = sum of species' presence probabilities; shading: number of cells; black: 1:1 line; Pearson $r = \res{a1:alphar}$).}
+\end{figure}
+
+\msubsection{Demonstration: Environmental change}
+
+\begin{itemize}
+  \item Setup: the concave layer shifted by +\res{a2:shift} (from 0--0.9 to 0.1--1); niches held fixed; communities redrawn.
+  \item $\alpha$ richness: mean \res{a2:alphamean0} $\rightarrow$ \res{a2:alphamean1}; \res{a2:pctcellsup}\% of cells gain species, \res{a2:pctcellsdown}\% lose them. A closed species pool gives the same picture (\res{a2_p1:alphamean0} $\rightarrow$ \res{a2_p1:alphamean1}).
+  \item Ranges: \res{a2:nsppexpand} species expand, \res{a2:nsppcontract} contract; the focal expander grows from \res{a2:focalrange0} to \res{a2:focalrange1} cells, the decliner shrinks from \res{a2:declinerrange0} to \res{a2:declinerrange1}.
+\end{itemize}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=6.5in]{fig_a2_envchange.pdf}
+  \caption*{\textbf{Figure 3}: REWRITE CAPTION. Environmental change: the Figure 2 landscape, with layer $e_2$ (concave turnover function) shifted by +\res{a2:shift} (from 0--0.9 to 0.1--1); species' niches held fixed, communities redrawn. Arrows point from before to after. (a) $e_2$, before $\rightarrow$ after. (b) $\alpha$ richness, before $\rightarrow$ after (mean \res{a2:alphamean0} $\rightarrow$ \res{a2:alphamean1}), then $\Delta\alpha$, the change in species per cell (diverging scale centered on 0). (c) Niches of two example species along $e_2$, other layers at each species' optimum: symmetric bumps in turnover units ($f(e_2)$, top), skewed in raw $e_2$ units (bottom), over histograms of the landscape's $e_2$ values before and after. (d) Each example species' expected presence probability, before $\rightarrow$ after: sp.~\res{a2:focal} (blue; expected range \res{a2:focalrange0} $\rightarrow$ \res{a2:focalrange1} cells) and sp.~\res{a2:decliner} (red; \res{a2:declinerrange0} $\rightarrow$ \res{a2:declinerrange1} cells). (e) GDM fits for $e_2$ before and after (dotted) vs the input turnover function (solid); gray box: the stretch of $e_2$ no longer occupied after the shift. (f) Range-size change across all species (log$_2$ after/before; dashed: no change; blue and red lines: the two example species; \res{a2:nsppexpand} expand, \res{a2:nsppcontract} contract). (g) Expected vs observed range-size change per species (black: 1:1 line; blue and red: the example species).}
+\end{figure}
+
+\msubsection{Demonstration: Empirical parameterization and sampling scheme}
+
+\begin{itemize}
+  \item Setup: Queensland Tropics; three GDM-derived layers (TXM, PTA, TNM); $\gamma = \res{a3:gamma}$; niche-width distribution parameterized from HAVPlot species with $\geq 30$ observations; \res{a3:nsims} simulations $\times$ \res{a3:nfits} GDM fits.
+  \item Census GDM vs input shares: \res{a3:sharefittxm} vs \res{a3:shareintxm} (TXM), \res{a3:sharefitpta} vs \res{a3:shareinpta} (PTA), \res{a3:sharefittnm} vs \res{a3:shareintnm} (TNM); RMSE \res{a3:rmsetxm}, \res{a3:rmsepta}, \res{a3:rmsetnm}.
+  \item Most variation comes from the community draw, not the choice of sites: between-simulation SD of fitted shares (e.g., \res{a3:sharesdbetweenpta} for PTA) is about five times the within-simulation SD (\res{a3:sharesdwithinpta}).
+  \item Biased sampling: the \res{a3:npo} ALA records fall in \res{a3:ncellsALA} cells, vs \res{a3:ncellsrandom} for the same number of random records; both presence-only GDMs are fitted on the same number of cells \hl{[DETH: rerun pending; numbers will update]}.
+  \item \hl{[DETH: comparisons across the four observation schemes are qualitative so far; numbers needed?]}
+  \item \hl{[DETH: earlier A3 versions captured the ``string of pearls'' of high $\alpha$ down the Wet Tropics coast better; now it's one big blob of high $\alpha$. Pretty close, but not yet what I'd expect; diagnose why.]}
+\end{itemize}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=6.5in]{fig_a3_gallery.pdf}
+  \caption*{\textbf{Figure 4}: REWRITE CAPTION. Simulated biodiversity in tropical Queensland, Australia, analyzed with a range of sampling schemes. \textbf{Community simulation} (top two rows): (a) the three environmental layers: TXM (annual mean maximum temperature), PTA (annual precipitation), TNM (annual mean minimum temperature); (b) simulated $\alpha$ richness ($\gamma = \res{a3:gamma}$); (c) input turnover functions (solid) vs those recovered by GDMs fitted to perfect censuses (dotted; \res{a3:nsims} simulations $\times$ \res{a3:nfits} fits), as shares of summed height; (d) census GDM, top three PCs as an RGB color composite. \textbf{Observation simulation} (bottom three rows), one column per observation scheme: census data at 50\% effort; census data at 5\% effort; presence-only records at random points; presence-only records at the locations of real ALA records (\res{a3:npo} records). (e) Sample locations (black points; land in gray). (f) Each scheme's GDM, top three PCs as RGB (colors aligned to panel d). (g) Each scheme's fitted turnover functions (dotted) over the inputs (faint solid), x-axis: position within each layer's occupied range.}
+\end{figure}
+
+%%%%%%%%%%%%
+% DISCUSSION
+%%%%%%%%%%%%
+\msection{Discussion}
+
+\begin{itemize}
+  \item \textbf{What \textit{lovebirds} is useful for.} A single ground-truth scenario can be observed in many different ways, allowing methods to be developed, validated, and compared on a common basis. Position it honestly within the landscape of existing software \citep{leroy,qiao}\hl{[CITE Grimmett et al. 2021; CITE Garwood et al. 2019 (RevoSIM)]}.
+  \item \textbf{Validation.} Briefly discuss how well \textit{lovebirds} validates against the variety of checks used: GDM recovers the input turnover shares (including correctly downweighting a near-flat layer), observed $\alpha$ matches expected $\alpha$, and the species--area relationship is plausible. Close with a few caveat sentences, e.g., GDM is fitted on the input knots, so A1 validates the simulator, not GDM's knot selection.
+  \item \textbf{Biased observation effort and reporting.} One particularly important value proposition of \textit{lovebirds} is to enable methodological research and development that can understand the influence of biased observation effort and biased reporting on results. Support with the presence-only rows of Figure 4 (ALA records cover \res{a3:ncellsALA} cells vs \res{a3:ncellsrandom} for the same number of random records).
+  \item \textbf{Sensitivity.}
+  \begin{itemize}
+    \item Niche-width distribution: results show substantial sensitivity to the parameterization of the distribution of species' niche widths ($\tilde{\sigma}_k$, $\tau$). In empirically parameterized simulations, users should therefore estimate this distribution carefully, because incomplete or unbalanced sampling across environmental space, and incomplete observation of sampled species' full realized niches across the broader geography surrounding a study region, could bias the estimates (A3: total share gap 0.197 using species with $\geq 5$ observations vs 0.120 using $\geq 30$).
+    \item \hl{[DETH: other sources of sensitivity to discuss or address]}
+  \end{itemize}
+  \item \textbf{Assumptions and limitations.}
+  \begin{itemize}
+    \item a niche-only model (no dispersal, biotic interactions, or demography)
+    \item niche centers drawn in proportion to environmental area, so $\alpha$ peaks where turnover is slowest
+    \item lower $\alpha$ at the ends of the turnover-function axes (edge effect)
+    \item $\alpha$ can vary only along directions where some turnover function has slope
+    \item turnover functions must cover the full current and future environmental space
+  \end{itemize}
+  \item \textbf{Runtime and scaling.} Measured wall-clock times for the simulation and observation steps, with laptop specs, plus their scaling with cells, species, and layers \hl{[DETH: check Big-O with Claude before drafting; A3 runtime value \res{a3:runtime} looks wrong (units?)]}.
+\end{itemize}
+
+\msection{Conclusions}
+
+\begin{itemize}
+  \item We have presented, validated, and demonstrated the value of \textit{lovebirds}. We anticipate it will be useful for a wide variety of research purposes.
+  \item Quick start: \texttt{pip install lovebirds}, then \texttt{run\_demo()}; permanent public GitHub repository at \hl{[DETH: URL; current remote is still erthward/sobig; is the package on PyPI yet?]}.
+\end{itemize}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% ACKNOWLEDGEMENTS AND STATEMENTS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\msection{Acknowledgements}
+
+\hl{[DETH: add TERN funding]}
+
+\msection{Conflict of Interest statement}
+
+The authors are aware of no conflicts of interest.
+
+\msection{Author Contributions}
+
+\msection{Data Availability}
+
+%%%%%%%%%%%%
+% REFERENCES
+%%%%%%%%%%%%
+\bibliographystyle{plainnat}
+\bibliography{Terasaki_Hart_lovebirds}
+
+%%%%%%%%%%%%%%%%%%%%%
+% FIGURES AND TABLES
+%%%%%%%%%%%%%%%%%%%%%
+\clearpage
+\msection{Figures and tables}
+
+
+\noindent\hl{\textbf{Figure 2} [DETH: ir table??] [DETH: or is this better as Fig S1?]}: Data structures and/or outputs
+
+\end{document}

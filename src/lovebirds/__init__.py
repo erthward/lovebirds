@@ -8,6 +8,6 @@ try:
 except PackageNotFoundError:
     __version__ = '0+unknown'
 
-from .main import fEnv, Species, Sim, run_demo
+from .main import fEnv, Species, Sim, run_demo, fenv_from_gdm_curve
 
 # Public API exports will go here as the package stabilizes.

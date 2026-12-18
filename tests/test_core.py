@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 import rioxarray as rxr
 import xarray as xr
-from scipy.stats import norm, chi2
+from scipy.stats import norm
 
 from lovebirds.main import Sim, fEnv, _pres_prob_matrix
 from conftest import SEED, make_env, make_fenvs, make_sim
@@ -21,13 +21,25 @@ from conftest import SEED, make_env, make_fenvs, make_sim
 ##########
 
 def test_fenv_rejects_bad_inputs():
-    # unordered knots, wrong number of coefficients, and nonzero final coefficient
+    # unordered knots, wrong number of coefficients, and a negative coefficient
     with pytest.raises(AssertionError):
         fEnv(id=0, knots=[0, 1, 0.5], coeffs=[1, 1, 1, 0])
     with pytest.raises(AssertionError):
         fEnv(id=0, knots=[0, 0.5, 1], coeffs=[1, 1, 0])
     with pytest.raises(AssertionError):
-        fEnv(id=0, knots=[0, 0.5, 1], coeffs=[1, 1, 1, 1])
+        fEnv(id=0, knots=[0, 0.5, 1], coeffs=[1, -1, 1, 0])
+
+
+def test_fenv_final_coefficient_sets_top_slope():
+    # (DETH, 2026-12-16) the final coefficient is no longer forced to 0:
+    # 0 -> flat at the top of the range; > 0 -> still rising there
+    flat = fEnv(id=0, knots=[0, 0.5, 1], coeffs=[1, 1, 1, 0])
+    rising = fEnv(id=0, knots=[0, 0.5, 1], coeffs=[1, 1, 1, 1])
+    # slopes over the last step of the 1000-point evaluation grid (exactly 0
+    # only at the top itself, so 'flat' means tiny here, not zero)
+    top_slope = lambda f: (f.y[-1] - f.y[-2]) / (f.x[-1] - f.x[-2])
+    assert top_slope(flat) < 0.01
+    assert top_slope(rising) > 1
 
 
 def test_fenv_is_monotone():
@@ -47,31 +59,72 @@ def test_pres_prob_closed_form(K):
     sigmas = rng.uniform(0.1, 0.5, (1, K))
     z = rng.uniform(0, 2, K)
     x = mus + z * sigmas
-    # default: geometric mean over axes of two-tailed normal tail probabilities
-    expected = np.prod(2 * norm.cdf(-z)) ** (1 / K)
+    # Gaussian hill height, peak 1: exp(-D^2 / 2)
+    expected = np.exp(-0.5 * np.sum(z ** 2))
     assert np.isclose(_pres_prob_matrix(x, mus, sigmas)[0, 0], expected)
-    # multivariate: P(chi2_K >= squared standardized distance)
-    expected_mvn = chi2.sf(np.sum(z ** 2), df=K)
-    assert np.isclose(_pres_prob_matrix(x, mus, sigmas, use_multivar_normal=True)[0, 0],
-                      expected_mvn)
 
 
 def test_pres_prob_is_one_at_niche_centre_and_symmetric():
     mus = np.array([[0.3, 0.6, 0.5]])
     sigmas = np.array([[0.1, 0.2, 0.3]])
-    for mvn in [False, True]:
-        assert np.isclose(_pres_prob_matrix(mus, mus, sigmas, use_multivar_normal=mvn)[0, 0], 1)
-        d = np.array([[0.05, -0.1, 0.2]])
-        p_plus = _pres_prob_matrix(mus + d, mus, sigmas, use_multivar_normal=mvn)
-        p_minus = _pres_prob_matrix(mus - d, mus, sigmas, use_multivar_normal=mvn)
-        assert np.isclose(p_plus, p_minus)
+    assert np.isclose(_pres_prob_matrix(mus, mus, sigmas)[0, 0], 1)
+    d = np.array([[0.05, -0.1, 0.2]])
+    p_plus = _pres_prob_matrix(mus + d, mus, sigmas)
+    p_minus = _pres_prob_matrix(mus - d, mus, sigmas)
+    assert np.isclose(p_plus, p_minus)
 
 
-def test_univariate_and_mvn_agree_when_K_is_1():
+def test_pres_prob_is_gaussian_bell_when_K_is_1():
+    # for one layer, P is the plain bell exp(-z^2 / 2) (no cusp at the centre)
     x = np.array([[0.2], [0.5], [0.9]])
     mus, sigmas = np.array([[0.5]]), np.array([[0.2]])
-    assert np.allclose(_pres_prob_matrix(x, mus, sigmas),
-                       _pres_prob_matrix(x, mus, sigmas, use_multivar_normal=True))
+    z = np.abs(x - mus) / sigmas
+    assert np.allclose(_pres_prob_matrix(x, mus, sigmas), np.exp(-0.5 * z ** 2))
+
+
+def test_pres_prob_unchanged_by_adding_a_layer_at_the_centre():
+    # (DETH, 2026-12-17) a layer on which the site sits exactly at the niche
+    # centre adds nothing to D^2, so it must not change P (under the old
+    # chi2_K tail probability it did: every extra layer widened every niche)
+    x = np.array([[0.2], [0.7]])
+    mus, sigmas = np.array([[0.5]]), np.array([[0.2]])
+    p1 = _pres_prob_matrix(x, mus, sigmas)
+    x2 = np.hstack([x, np.full((2, 1), 0.3)])
+    p2 = _pres_prob_matrix(x2, np.array([[0.5, 0.3]]), np.array([[0.2, 0.1]]))
+    assert np.allclose(p1, p2)
+
+
+@pytest.mark.parametrize("K", [1, 2, 3, 5])
+def test_pres_prob_matches_scipy_mvn_density(K):
+    # (DETH, 2026-12-17) independent check of the hard-coded formula: P must be
+    # scipy's multivariate normal density (diagonal covariance s^2), divided
+    # by its value at the centre, so that the peak is 1
+    from scipy.stats import multivariate_normal
+    rng = np.random.default_rng(SEED)
+    mu = rng.random(K)
+    s = rng.uniform(0.1, 0.5, K)
+    x = mu + rng.normal(0, 1, (50, K)) * s
+    mvn = multivariate_normal(mean=mu, cov=np.diag(s ** 2))
+    expected = mvn.pdf(x) / mvn.pdf(mu)
+    assert np.allclose(_pres_prob_matrix(x, mu[None], s[None])[:, 0], expected)
+
+
+def test_pres_prob_matches_histogram_of_numpy_normal_draws():
+    # (DETH, 2026-12-17) Monte Carlo check: a fine histogram of many numpy
+    # normal draws (mean mu, SD s), rescaled so the bin at the centre is 1,
+    # traces the same bell as P
+    # NOTE: tolerance 0.02 covers sampling noise at 2e6 draws and 41 bins
+    rng = np.random.default_rng(SEED)
+    mu, s = 0.4, 0.1
+    draws = rng.normal(mu, s, 2_000_000)
+    edges = np.linspace(mu - 3 * s, mu + 3 * s, 42)
+    dens, _ = np.histogram(draws, bins=edges, density=True)
+    mids = (edges[:-1] + edges[1:]) / 2
+    # rescale by the true peak density, 1 / (s sqrt(2 pi)), so the peak is 1
+    # (averaging the bell over bins 0.15 s wide biases them by only ~0.1%)
+    emp = dens * s * np.sqrt(2 * np.pi)
+    P = _pres_prob_matrix(mids[:, None], np.array([[mu]]), np.array([[s]]))[:, 0]
+    assert np.max(np.abs(emp - P)) < 0.02, np.max(np.abs(emp - P))
 
 
 ##########
@@ -81,28 +134,210 @@ def test_univariate_and_mvn_agree_when_K_is_1():
 def test_niche_widths_respect_floor_without_a_spike():
     # truncated (not clipped) lognormal: all s >= floor, and no pile-up at it;
     # median near niche_s_median (truncation trims only a tiny lower tail)
-    s = make_sim(gamma=2000, niche_s_median=0.1, niche_s_logsd=0.5, niche_s_min=0.05)
-    w = np.array([[n[1] for n in s.spp[i].niche] for i in s.spp])
+    sim = make_sim(gamma=2000, niche_s_median=0.1, niche_s_logsd=0.5, niche_s_min=0.05)
+    w = np.array([sim.spp[i].niche_width for i in sim.spp])
     assert np.all(w >= 0.05 * (1 - 1e-9))
     assert np.mean(w < 0.05 * 1.01) < 0.01
     assert 0.09 < np.median(w) < 0.12
 
 
+def test_niche_s_median_is_one_shared_value():
+    # (DETH, 2026-12-19) one simulation-wide s distribution: every layer's
+    # widths share the same median, and per-layer medians are rejected
+    sim = make_sim(gamma=3000, niche_s_median=0.1, niche_s_min=0.01)
+    w = np.array([sim.spp[i].niche_width for i in sim.spp])
+    assert np.allclose(np.median(w, axis=0), 0.1, rtol=0.1)
+    with pytest.raises(AssertionError, match="niche_s_median"):
+        make_sim(niche_s_median=[0.05, 0.1, 0.2])
+
+
+def test_niche_centre_weights_shift_centres_and_validate():
+    # weighting only cells where layer 0 > 0.5 should pull niche centres toward
+    # high layer-0 values (vs uniform weights); negative weights must raise
+    env = make_env()
+    w = (env[0] > 0.5).astype(float)
+    c0 = lambda sim: np.array([sim.spp[i].niche_centre[0] for i in sim.spp])
+    uni = make_sim(gamma=500)
+    wtd = make_sim(gamma=500, niche_centre_weights=w)
+    assert np.mean(c0(wtd)) > np.mean(c0(uni)) + 0.1
+    with pytest.raises(AssertionError, match=">= 0"):
+        make_sim(niche_centre_weights=w - 1)
+
+
+def _all_cells_pres_probs(sim):
+    """(n_cells, n_spp) presence probabilities over a Sim's whole landscape"""
+    return sim._pres_probs(np.stack([e.ravel() for e in sim.env], axis=1))
+
+
+@pytest.mark.parametrize("p", [0.05, 0.5])
+def test_every_species_reaches_the_landscape(p):
+    # (DETH, 2026-12-16) min_niche_overlap = p guarantees every species a
+    # presence probability >= p in at least one cell (its anchor cell)
+    sim = make_sim(gamma=300, min_niche_overlap=p)
+    assert np.all(_all_cells_pres_probs(sim).max(axis=0) >= p - 1e-9)
+
+
+def test_min_niche_overlap_of_1_centres_niches_on_cells():
+    # p = 1: no displacement, so every niche sits exactly on some cell's
+    # environment (presence probability 1 there): the closed species pool
+    sim = make_sim(gamma=200, min_niche_overlap=1)
+    assert np.allclose(_all_cells_pres_probs(sim).max(axis=0), 1)
+
+
+def test_niche_centres_can_lie_beyond_the_splines():
+    # with the default overlap, some species are centred beyond a spline's
+    # top or bottom (no native-unit centre there: NaN), yet still reach the
+    # landscape
+    sim = make_sim(gamma=500)
+    raw = np.array([sim.spp[i].niche_centre_raw for i in sim.spp])
+    assert np.isnan(raw).any()
+    assert np.all(_all_cells_pres_probs(sim).max(axis=0) >= 0.05 - 1e-9)
+
+
+def test_raw_niche_centres_map_back_to_spline_centres():
+    # native-unit centres are the inverse of f(Env), and NaN only beyond its range
+    sim = make_sim(gamma=300)
+    for k, f in enumerate(sim.fenvs):
+        c = np.array([sim.spp[i].niche_centre[k] for i in sim.spp])
+        raw = np.array([sim.spp[i].niche_centre_raw[k] for i in sim.spp])
+        ok = np.isfinite(raw)
+        assert np.allclose(f.transform(raw[ok]), c[ok], atol=1e-6)
+        assert np.all((c[~ok] < f.y[0]) | (c[~ok] > f.y[-1]))
+
+
+def test_niche_property_pairs_centres_with_widths():
+    # Species.niche: a read-only (K, 2) view of (centre, width) per layer,
+    # built from the stored attributes, so it tracks edits to them
+    sim = make_sim(gamma=5)
+    sp = sim.spp[0]
+    assert sp.niche.shape == (sim._n_lyrs, 2)
+    assert np.array_equal(sp.niche[:, 0], sp.niche_centre)
+    assert np.array_equal(sp.niche[:, 1], sp.niche_width)
+    sp.niche_width = sp.niche_width * 2
+    assert np.array_equal(sp.niche[:, 1], sp.niche_width)
+    with pytest.raises(AttributeError):
+        sp.niche = np.zeros((sim._n_lyrs, 2))
+
+
+def test_flat_stretch_raw_centres_spread_across_the_stretch():
+    # an all-zero f(Env) is one flat stretch: with p = 1 every centre sits at
+    # 0 on that axis, and its native-unit centre is drawn from anywhere in
+    # the stretch (not piled up at one end)
+    fenvs = make_fenvs()
+    fenvs[2] = fEnv(id=2, knots=[0.0, 0.25, 0.5, 0.75, 1.0], coeffs=[0, 0, 0, 0, 0, 0])
+    sim = make_sim(gamma=200, fenvs=fenvs, min_niche_overlap=1)
+    raw2 = np.array([sim.spp[i].niche_centre_raw[2] for i in sim.spp])
+    assert np.all((raw2 >= 0) & (raw2 <= 1)) and np.std(raw2) > 0.2
+
+
+def test_min_niche_overlap_is_validated():
+    with pytest.raises(AssertionError, match="min_niche_overlap"):
+        make_sim(min_niche_overlap=1.5)
+
+
+def test_fenv_from_gdm_curve_round_trip():
+    from lovebirds import fenv_from_gdm_curve
+    f = make_fenvs()[1]
+    # (1) full range: the curve itself is recovered
+    g = fenv_from_gdm_curve(f.x, f.y, f.knots, verbose=False)
+    assert np.allclose(g.transform(f.x), f.y, atol=1e-6)
+    # (2) GDM-style: traced over a sub-range only, re-anchored at 0; the
+    #     shape (differences between values) is recovered
+    sel = (f.x >= 0.2) & (f.x <= 0.8)
+    xs, ys = f.x[sel], f.y[sel] - f.y[sel][0]
+    g = fenv_from_gdm_curve(xs, ys, f.knots, verbose=False)
+    fitted = g.transform(xs)
+    assert np.allclose(fitted - fitted[0], ys, atol=1e-6)
+
+
+###############
+# OCEAN MASK
+###############
+def _masked_env():
+    """test landscape with its last column NaN in every layer (an 'ocean')
+    and one more cell NaN in layer 2 only (masked too)"""
+    env = [e.copy() for e in make_env()]
+    for e in env:
+        e[:, -1] = np.nan
+    env[2][0, 0] = np.nan
+    return env
+
+
+def test_masked_cells_get_no_community_or_observations():
+    sim = make_sim(env=_masked_env(), gamma=200)
+    expected_mask = np.ones(sim._dims, dtype=bool)
+    expected_mask[:, -1] = False
+    expected_mask[0, 0] = False
+    assert np.array_equal(sim.mask, expected_mask)
+    alpha = np.array([len(c) for c in sim.comms]).reshape(sim._dims)
+    assert np.all(alpha[~sim.mask] == 0) and alpha[sim.mask].sum() > 0
+    # a census reports one row per study-area cell, each in an unmasked cell
+    obs = sim.sim_obs(scheme="perfect")
+    assert len(obs) == sim.mask.sum()
+    rows, cols = sim._xy_to_rc(obs[["x", "y"]].values)
+    assert np.all(sim.mask[rows, cols])
+
+
+def test_survey_sites_in_masked_cells_raise():
+    sim = make_sim(env=_masked_env())
+    # (4.5, 3.5) is the centre of row 3 of the masked last column
+    with pytest.raises(AssertionError, match="masked"):
+        sim.sim_obs(scheme="sample", survey_sites=[(4.5, 3.5)], effort=0.5)
+
+
+def test_draw_survey_sites_avoids_masked_cells():
+    sim = make_sim(env=_masked_env())
+    # NaN weights on masked cells are allowed (they're ignored)
+    w = np.ones(sim._dims)
+    w[~sim.mask] = np.nan
+    pts = sim.draw_survey_sites(500, sampling_weights=w, seed=SEED)
+    rows, cols = sim._xy_to_rc(pts)
+    assert np.all(sim.mask[rows, cols])
+
+
+def test_niche_centre_weights_may_be_nan_outside_mask():
+    env = _masked_env()
+    w = np.ones(env[0].shape)
+    w[np.isnan(env[0])] = np.nan
+    sim = make_sim(env=env, niche_centre_weights=w)
+    assert len(sim.spp) == sim.gamma
+
+
+def test_update_env_with_different_mask_raises():
+    sim = make_sim(env=_masked_env())
+    new = [e.copy() for e in _masked_env()]
+    new[0][3, 2] = np.nan
+    with pytest.raises(AssertionError, match="NaN pattern"):
+        sim.update_env(new)
+
+
+def test_gdm_runs_on_masked_landscape(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sim = make_sim(env=_masked_env(), gamma=200)
+    fits, pca = sim.run_GDM(implementation="py")
+    assert len(fits) > 0
+    # the PCA map is undefined outside the study area
+    assert np.all(np.isnan(np.asarray(pca.values)[:, ~sim.mask]))
+
+
 def _sim_with_fixed_niches(fenvs, mus, width=0.1):
-    """Sim on the test landscape whose species' niches are overwritten by hand"""
-    s = make_sim(gamma=len(mus), fenvs=fenvs)
+    """Sim on the test landscape whose species' niches are overwritten by hand
+    (centres given in native units, mapped onto the spline-scaled axes)"""
+    sim = make_sim(gamma=len(mus), fenvs=fenvs)
     for i, mu in enumerate(mus):
-        s.spp[i].niche = [(m, width) for m in mu]
-    return s
+        sim.spp[i].niche_centre = sim._to_spline_space(np.array([mu]))[0]
+        sim.spp[i].niche_width = np.full(len(mu), width)
+        sim.spp[i].niche_centre_raw = np.asarray(mu, dtype=float)
+    return sim
 
 
 def test_flat_spline_does_not_filter_species():
     # an all-zero f(Env) maps every value to 0, so that layer can't sort species
     fenvs = make_fenvs()
     fenvs[2] = fEnv(id=2, knots=[0.0, 0.25, 0.5, 0.75, 1.0], coeffs=[0, 0, 0, 0, 0, 0])
-    s = _sim_with_fixed_niches(fenvs, [[0.5, 0.5, 0.1]])
+    sim = _sim_with_fixed_niches(fenvs, [[0.5, 0.5, 0.1]])
     site_env = np.array([[0.5, 0.5, 0.1], [0.5, 0.5, 0.9]])
-    P = s._pres_probs(site_env)
+    P = sim._pres_probs(site_env)
     assert np.isclose(P[0, 0], P[1, 0]) and np.isclose(P[0, 0], 1.0)
 
 
@@ -110,8 +345,8 @@ def test_same_raw_step_costs_more_where_spline_is_steep():
     # layer 0's f(Env) is steep at its low end and flat at its high end, so a
     # 0.05 step away from a niche centre lowers suitability more near 0.1 than
     # near 0.9 (i.e., effective raw niche width ~ s / slope)
-    s = _sim_with_fixed_niches(make_fenvs(), [[0.1, 0.5, 0.5], [0.9, 0.5, 0.5]])
-    P = s._pres_probs(np.array([[0.15, 0.5, 0.5], [0.95, 0.5, 0.5]]))
+    sim = _sim_with_fixed_niches(make_fenvs(), [[0.1, 0.5, 0.5], [0.9, 0.5, 0.5]])
+    P = sim._pres_probs(np.array([[0.15, 0.5, 0.5], [0.95, 0.5, 0.5]]))
     assert P[0, 0] < P[1, 1]
 
 
@@ -129,16 +364,17 @@ def test_spline_height_sets_layer_influence():
 
 def test_env_outside_spline_range_raises():
     # splines must span every environmental value a Sim sees (current and future)
-    s = make_sim()
+    sim = make_sim()
     env = make_env()
     env[0] = env[0] + 0.5
     with pytest.raises(AssertionError, match="extend its knots"):
-        s.update_env(env)
+        sim.update_env(env)
 
 
 def test_niche_centres_scale_with_layer_units():
-    # multiplying one layer (and its f(Env) knots) by 100 should multiply the
-    # niche centres drawn on that axis by exactly 100 (KDE fitted on standardized layers)
+    # multiplying one layer (and its f(Env) knots) by 100 leaves its spline
+    # values unchanged, so it should multiply the native-unit niche centres on
+    # that axis by exactly 100 (NaN, beyond the spline, in both)
     base = make_sim(gamma=30)
     env = make_env()
     env[1] = env[1] * 100
@@ -146,9 +382,9 @@ def test_niche_centres_scale_with_layer_units():
     fenvs[1] = fEnv(id=1, knots=np.array([0.0, 0.25, 0.5, 0.75, 1.0]) * 100,
                     coeffs=[0.2, 0.5, 6, 0.5, 0.2, 0])
     scaled = make_sim(gamma=30, env=env, fenvs=fenvs)
-    mu_base = np.array([base.spp[s].niche[1][0] for s in base.spp])
-    mu_scaled = np.array([scaled.spp[s].niche[1][0] for s in scaled.spp])
-    assert np.allclose(mu_scaled, mu_base * 100)
+    mu_base = np.array([base.spp[sp].niche_centre_raw[1] for sp in base.spp])
+    mu_scaled = np.array([scaled.spp[sp].niche_centre_raw[1] for sp in scaled.spp])
+    assert np.allclose(mu_scaled, mu_base * 100, equal_nan=True)
 
 
 ###########################
@@ -183,7 +419,7 @@ def test_sites_follow_north_up_convention(sim):
 def test_perfect_census_matches_comms(sim):
     df = sim.sim_obs(scheme="perfect")
     assert list(df.columns[:3]) == ["site", "x", "y"]
-    mat = df[[f"spp{s}" for s in range(sim.gamma)]].values
+    mat = df[[f"spp{sp}" for sp in range(sim.gamma)]].values
     for i, comm in enumerate(sim.comms):
         for sp in range(sim.gamma):
             assert mat[i, sp] == comm.get(sp, 0)
@@ -241,9 +477,12 @@ def test_total_observed_matches_effort(sim):
 
 def test_detection_probability_scales_counts():
     # one species, d = 0.4, effort = 0.5 -> each individual seen with p = 0.2
-    s = make_sim(gamma=1, detect_probs=np.array([0.4]), max_poisson_lambdas=np.array([40.0]))
-    census = s.sim_obs(scheme="perfect")["spp0"].values.sum()
-    seen = s.sim_obs(scheme="sample", effort=0.5, by_detect_prob=True)["spp0"].values.sum()
+    # NOTE: min_niche_overlap=1 (niche centred on a cell: P = 1 there), so the
+    #       lone species is certain to occur somewhere
+    sim = make_sim(gamma=1, detect_probs=np.array([0.4]), max_poisson_lambdas=np.array([40.0]),
+                   min_niche_overlap=1)
+    census = sim.sim_obs(scheme="perfect")["spp0"].values.sum()
+    seen = sim.sim_obs(scheme="sample", effort=0.5, by_detect_prob=True)["spp0"].values.sum()
     sd = np.sqrt(census * 0.2 * 0.8)
     assert census > 0
     assert abs(seen - 0.2 * census) < 5 * sd
@@ -286,10 +525,10 @@ def test_low_detectability_species_are_undersampled():
     # (relative to its abundance) than one with d = 1
     # NOTE: very broad niches, so both species occur nearly everywhere (the test
     #       is about detection, not about whether the species occur)
-    s = make_sim(gamma=2, detect_probs=np.array([1.0, 0.01]), max_poisson_lambdas=np.array([40.0, 40.0]),
-                 niche_s_median=5.0, niche_s_min=1.0)
-    census = s.sim_obs(scheme="perfect")
-    samp = s.sim_obs(scheme="sample", effort=0.2, by_detect_prob=True)
+    sim = make_sim(gamma=2, detect_probs=np.array([1.0, 0.01]), max_poisson_lambdas=np.array([40.0, 40.0]),
+                   niche_s_median=5.0, niche_s_min=1.0)
+    census = sim.sim_obs(scheme="perfect")
+    samp = sim.sim_obs(scheme="sample", effort=0.2, by_detect_prob=True)
     frac = samp[["spp0", "spp1"]].values.sum(axis=0) / census[["spp0", "spp1"]].values.sum(axis=0)
     assert frac[0] > 5 * frac[1]
 
@@ -410,23 +649,23 @@ def test_gdm_knots_input_spans_fenv_range(sim, tmp_path, monkeypatch):
 ###########################
 
 def test_update_env_resimulates_only_on_change():
-    s = make_sim()
-    comms_before = s.comms
-    s.update_env([e.copy() for e in s.env])
-    assert s.comms is comms_before
-    new_env = [e.copy() for e in s.env]
+    sim = make_sim()
+    comms_before = sim.comms
+    sim.update_env([e.copy() for e in sim.env])
+    assert sim.comms is comms_before
+    new_env = [e.copy() for e in sim.env]
     new_env[0] = np.clip(new_env[0] + 0.3, 0, 1)
-    s.update_env(new_env)
-    assert s.comms is not comms_before
-    assert len(s.comms) == s.n_sites
+    sim.update_env(new_env)
+    assert sim.comms is not comms_before
+    assert len(sim.comms) == sim.n_sites
 
 
 def test_update_env_rejects_nans():
-    s = make_sim()
-    bad = [e.copy() for e in s.env]
+    sim = make_sim()
+    bad = [e.copy() for e in sim.env]
     bad[0][0, 0] = np.nan
     with pytest.raises(AssertionError):
-        s.update_env(bad)
+        sim.update_env(bad)
 
 
 ###########################
@@ -443,7 +682,7 @@ def test_save_load_roundtrip(sim, tmp_path):
 
 def test_plots_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    s = make_sim()
-    s.run_GDM(implementation="py")
-    s.plot()
-    s.plot_expec_vs_obser_sp_distr(sp=0)
+    sim = make_sim()
+    sim.run_GDM(implementation="py")
+    sim.plot()
+    sim.plot_expec_vs_obser_sp_distr(sp=0)
